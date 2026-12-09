@@ -9,7 +9,6 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import net.javacrumbs.shedlock.spring.annotation.SchedulerLock;
 import org.springframework.data.domain.Range;
-import org.springframework.data.redis.connection.stream.Consumer;
 import org.springframework.data.redis.connection.stream.MapRecord;
 import org.springframework.data.redis.connection.stream.PendingMessage;
 import org.springframework.data.redis.connection.stream.PendingMessages;
@@ -35,13 +34,14 @@ public class RedisStreamRecoveryJob {
 
     private static final int MAX_DELIVERY_COUNT = 3;
     private static final long MIN_IDLE_MINUTES = 2;
+    private static final long PEL_BATCH_SIZE = 20;
 
     /**
      * Định kỳ quét PEL cho Ticket Stream mỗi 1 phút.
      * ShedLock đảm bảo chỉ có 1 instance xử lý tại một thời điểm.
      */
     @Scheduled(fixedDelay = 60_000)
-    @SchedulerLock(name = "recoverTicketStreamJob", lockAtMostFor = "PT50S", lockAtLeastFor = "PT5S")
+    @SchedulerLock(name = "recoverTicketStreamJob", lockAtMostFor = "PT3M", lockAtLeastFor = "PT5S")
     public void recoverTicketPendingMessages() {
         recoverStream(
                 RedisStreamConfig.STREAM_KEY,
@@ -56,7 +56,7 @@ public class RedisStreamRecoveryJob {
      * Tách riêng độc lập với Ticket Stream để không bị chặn lẫn nhau.
      */
     @Scheduled(fixedDelay = 60_000)
-    @SchedulerLock(name = "recoverAuthVerifyStreamJob", lockAtMostFor = "PT50S", lockAtLeastFor = "PT5S")
+    @SchedulerLock(name = "recoverAuthVerifyStreamJob", lockAtMostFor = "PT3M", lockAtLeastFor = "PT5S")
     public void recoverAuthVerifyPendingMessages() {
         recoverStream(
                 RedisStreamConfig.AUTH_STREAM_KEY,
@@ -71,7 +71,7 @@ public class RedisStreamRecoveryJob {
      * Tách riêng độc lập để không bị chặn lẫn nhau.
      */
     @Scheduled(fixedDelay = 60_000)
-    @SchedulerLock(name = "recoverForgotPasswordStreamJob", lockAtMostFor = "PT50S", lockAtLeastFor = "PT5S")
+    @SchedulerLock(name = "recoverForgotPasswordStreamJob", lockAtMostFor = "PT3M", lockAtLeastFor = "PT5S")
     public void recoverForgotPasswordPendingMessages() {
         recoverStream(
                 RedisStreamConfig.FORGOT_PASSWORD_STREAM_KEY,
@@ -85,7 +85,7 @@ public class RedisStreamRecoveryJob {
      * Định kỳ quét PEL cho Event Qdrant Sync Stream mỗi 1 phút.
      */
     @Scheduled(fixedDelay = 60_000)
-    @SchedulerLock(name = "recoverEventQdrantStreamJob", lockAtMostFor = "PT50S", lockAtLeastFor = "PT5S")
+    @SchedulerLock(name = "recoverEventQdrantStreamJob", lockAtMostFor = "PT3M", lockAtLeastFor = "PT5S")
     public void recoverEventQdrantPendingMessages() {
         recoverStream(
                 RedisStreamConfig.EVENT_QDRANT_STREAM_KEY,
@@ -104,13 +104,15 @@ public class RedisStreamRecoveryJob {
         try {
             PendingMessages pendingMessages = stringRedisTemplate.opsForStream().pending(
                     streamKey,
-                    Consumer.from(groupName, consumerName),
+                    groupName,
                     Range.unbounded(),
-                    50);
+                    PEL_BATCH_SIZE);
 
             if (pendingMessages == null || pendingMessages.isEmpty()) {
                 return;
             }
+
+            Duration minIdleDuration = Duration.ofMinutes(MIN_IDLE_MINUTES);
 
             for (PendingMessage msg : pendingMessages) {
                 // 1. Kiểm tra số lần thử lại để tránh Poison Pill
@@ -125,16 +127,20 @@ public class RedisStreamRecoveryJob {
                 // Điều này ĐẢM BẢO KHÔNG BAO GIỜ đụng vào tin nhắn đang được consumer xử lý
                 // bình thường
                 Duration idleTime = msg.getElapsedTimeSinceLastDelivery();
-                if (idleTime.toMinutes() >= MIN_IDLE_MINUTES) {
+                if (idleTime.compareTo(minIdleDuration) >= 0) {
                     log.info("{} Phát hiện tin Pending cần xử lý lại: ID={}, idle={}s, deliveryCount={}",
                             logPrefix, msg.getIdAsString(), idleTime.toSeconds(), msg.getTotalDeliveryCount());
 
-                    List<MapRecord<String, Object, Object>> records = stringRedisTemplate.opsForStream().range(
+                    // Dùng XCLAIM để Redis tự động tăng deliveryCount và reset idleTime về 0
+                    List<MapRecord<String, Object, Object>> claimedRecords = stringRedisTemplate.opsForStream().claim(
                             streamKey,
-                            Range.closed(msg.getIdAsString(), msg.getIdAsString()));
+                            groupName,
+                            consumerName,
+                            minIdleDuration,
+                            msg.getId());
 
-                    if (records != null && !records.isEmpty()) {
-                        MapRecord<String, Object, Object> rawRec = records.get(0);
+                    if (claimedRecords != null && !claimedRecords.isEmpty()) {
+                        MapRecord<String, Object, Object> rawRec = claimedRecords.get(0);
                         Map<String, String> converted = new HashMap<>();
                         rawRec.getValue().forEach((k, v) -> converted.put(String.valueOf(k), String.valueOf(v)));
                         MapRecord<String, String, String> typedRecord = MapRecord.create(rawRec.getStream(), converted)
