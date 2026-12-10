@@ -1,7 +1,9 @@
 package com.example.event.component;
 
 import com.example.event.config.RedisStreamConfig;
+import com.example.event.constant.IdempotencyExecutionResult;
 import com.example.event.dto.TicketEmailMessage;
+import com.example.event.service.ConsumerIdempotencyService;
 import com.example.event.service.TicketMailService;
 import com.example.event.service.TicketPdfService;
 import lombok.RequiredArgsConstructor;
@@ -19,11 +21,11 @@ import java.util.List;
  * Consumes batch messages from the Redis Stream "stream:ticket-email".
  *
  * Flow per message (one reservation):
- * 1. Parse fields → List<TicketEmailMessage>
- * 2. Check Idempotency via Business Key (reservationId) in Redis
+ * 1. Parse fields -> List<TicketEmailMessage>
+ * 2. Check Idempotency via _outboxId in MySQL
  * 3. Generate PDFs for each ticket
  * 4. Send one email with all PDFs attached
- * 5. Mark Idempotency as SENT and ACK
+ * 5. Mark Idempotency as COMPLETED and ACK
  */
 @Slf4j
 @Component
@@ -34,11 +36,9 @@ public class TicketEmailConsumer
     private final TicketPdfService ticketPdfService;
     private final TicketMailService ticketMailService;
     private final StringRedisTemplate stringRedisTemplate;
+    private final ConsumerIdempotencyService consumerIdempotencyService;
 
-    private static final String IDEMPOTENCY_KEY_FORMAT = "idempotency:email:ticket:%s";
-    private static final String STATUS_PROCESSING = "PROCESSING";
-    private static final String STATUS_SENT = "SENT";
-
+    private static final String CONSUMER_GROUP = "TICKET_EMAIL";
     private static final Duration LOCK_TIMEOUT = Duration.ofMinutes(2);
     private static final Duration COMPLETED_TTL = Duration.ofDays(7);
 
@@ -47,7 +47,6 @@ public class TicketEmailConsumer
         String recordId = record.getId().getValue();
         log.info("[TICKET-CONSUMER] Bắt đầu xử lý batch record={}", recordId);
 
-        String idempotencyKey = null;
         try {
             // 1. Parse batch tickets from Map
             List<TicketEmailMessage> tickets = TicketEmailMessage.fromBatchMap(record.getValue());
@@ -58,69 +57,53 @@ public class TicketEmailConsumer
             }
 
             String reservationId = tickets.get(0).getReservationId();
-            if (reservationId == null || reservationId.isBlank()) {
-                log.error("[TICKET-CONSUMER] Thiếu reservationId trong record={}, tiến hành ACK để bỏ qua.", recordId);
+            String outboxId = record.getValue().get("_outboxId");
+            if (reservationId == null || reservationId.isBlank() || outboxId == null || outboxId.isBlank()) {
+                log.error(
+                        "[TICKET-CONSUMER] Thiếu reservationId hoặc _outboxId trong record={}, tiến hành ACK để bỏ qua.",
+                        recordId);
                 ack(record);
                 return;
             }
 
-            idempotencyKey = String.format(IDEMPOTENCY_KEY_FORMAT, reservationId);
+            // 2. Kiểm tra Idempotency trên MySQL và gửi mail ngoài DB transaction
+            IdempotencyExecutionResult result = consumerIdempotencyService.executeIdempotently(
+                    CONSUMER_GROUP,
+                    outboxId,
+                    LOCK_TIMEOUT,
+                    COMPLETED_TTL,
+                    () -> {
+                        log.info("[TICKET-CONSUMER] Đang xử lý {} vé cho đơn hàng {}",
+                                tickets.size(), reservationId);
 
-            // 2. Kiểm tra Idempotency bằng atomic SETNX
-            Boolean acquired = stringRedisTemplate.opsForValue()
-                    .setIfAbsent(idempotencyKey, STATUS_PROCESSING, LOCK_TIMEOUT);
+                        List<byte[]> pdfList = new ArrayList<>();
+                        for (TicketEmailMessage ticket : tickets) {
+                            pdfList.add(ticketPdfService.generatePdf(ticket));
+                        }
 
-            if (Boolean.FALSE.equals(acquired)) {
-                String currentStatus = stringRedisTemplate.opsForValue().get(idempotencyKey);
-                if (STATUS_SENT.equals(currentStatus)) {
-                    log.info(
-                            "[TICKET-CONSUMER] Email cho reservationId={} đã được gửi thành công trước đó. Bỏ qua và ACK record={}",
-                            reservationId, recordId);
+                        ticketMailService.sendAllTickets(tickets, pdfList);
+                    });
+
+            switch (result) {
+                case EXECUTED -> {
                     ack(record);
-                    return;
-                } else if (STATUS_PROCESSING.equals(currentStatus)) {
-                    log.warn(
-                            "[TICKET-CONSUMER] Đơn hàng reservationId={} đang được worker khác xử lý. Bỏ qua record={}",
-                            reservationId, recordId);
-                    return;
+                    log.info("[TICKET-CONSUMER] Xử lý thành công record={}, outboxId={} cho đơn hàng {}",
+                            recordId, outboxId, reservationId);
                 }
+                case ALREADY_COMPLETED -> {
+                    log.info(
+                            "[TICKET-CONSUMER] Email cho reservationId={} (outboxId={}) đã được gửi thành công trước đó. Bỏ qua và ACK record={}",
+                            reservationId, outboxId, recordId);
+                    ack(record);
+                }
+                case IN_PROGRESS -> log.warn(
+                        "[TICKET-CONSUMER] Đơn hàng reservationId={} (outboxId={}) đang được worker khác xử lý. Bỏ qua record={}",
+                        reservationId, outboxId, recordId);
             }
-
-            log.info("[TICKET-CONSUMER] Đang xử lý {} vé cho đơn hàng {}",
-                    tickets.size(), reservationId);
-
-            // 3. Generate PDF for each ticket
-            List<byte[]> pdfList = new ArrayList<>();
-            for (TicketEmailMessage ticket : tickets) {
-                pdfList.add(ticketPdfService.generatePdf(ticket));
-            }
-
-            // 4. Send one email with all PDFs
-            ticketMailService.sendAllTickets(tickets, pdfList);
-
-            // 5. Đánh dấu trạng thái đã gửi thành công (giữ 7 ngày)
-            stringRedisTemplate.opsForValue().set(idempotencyKey, STATUS_SENT, COMPLETED_TTL);
-
-            // 6. ACK on success
-            ack(record);
-            log.info("[TICKET-CONSUMER] Xử lý thành công record={} cho đơn hàng {}",
-                    recordId, reservationId);
 
         } catch (Exception e) {
             log.error("[TICKET-CONSUMER] Xử lý thất bại batch record={}: {}",
                     recordId, e.getMessage(), e);
-            // Nếu lỗi xảy ra khi đang xử lý, xóa key PROCESSING để cho phép retry
-            if (idempotencyKey != null) {
-                try {
-                    String status = stringRedisTemplate.opsForValue().get(idempotencyKey);
-                    if (STATUS_PROCESSING.equals(status)) {
-                        stringRedisTemplate.delete(idempotencyKey);
-                    }
-                } catch (Exception ex) {
-                    log.error("[TICKET-CONSUMER] Lỗi khi giải phóng lock idempotency cho key={}: {}", idempotencyKey,
-                            ex.getMessage());
-                }
-            }
         }
     }
 

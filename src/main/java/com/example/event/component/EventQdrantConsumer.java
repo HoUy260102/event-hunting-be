@@ -2,8 +2,10 @@ package com.example.event.component;
 
 import com.example.event.config.RedisStreamConfig;
 import com.example.event.constant.EventStatus;
+import com.example.event.constant.IdempotencyExecutionResult;
 import com.example.event.entity.Event;
 import com.example.event.repository.EventRepository;
+import com.example.event.service.ConsumerIdempotencyService;
 import com.example.event.service.QdrantClientService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -12,6 +14,7 @@ import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.stream.StreamListener;
 import org.springframework.stereotype.Component;
 
+import java.time.Duration;
 import java.util.Map;
 
 @Slf4j
@@ -22,6 +25,11 @@ public class EventQdrantConsumer implements StreamListener<String, MapRecord<Str
     private final QdrantClientService qdrantClientService;
     private final EventRepository eventRepository;
     private final StringRedisTemplate stringRedisTemplate;
+    private final ConsumerIdempotencyService consumerIdempotencyService;
+
+    private static final String CONSUMER_GROUP = "EVENT_QDRANT_SYNC";
+    private static final Duration LOCK_TIMEOUT = Duration.ofMinutes(2);
+    private static final Duration COMPLETED_TTL = Duration.ofDays(1);
 
     @Override
     public void onMessage(MapRecord<String, String, String> record) {
@@ -36,9 +44,10 @@ public class EventQdrantConsumer implements StreamListener<String, MapRecord<Str
 
         String eventId = value.get("eventId");
         String action = value.getOrDefault("action", "UPSERT");
+        String outboxId = value.get("_outboxId");
 
-        if (eventId == null || eventId.isBlank()) {
-            log.warn("[QDRANT-CONSUMER] Record {} thiếu eventId. Tiến hành ACK bỏ qua.", recordId);
+        if (eventId == null || eventId.isBlank() || outboxId == null || outboxId.isBlank()) {
+            log.warn("[QDRANT-CONSUMER] Record {} thiếu eventId hoặc _outboxId. Tiến hành ACK bỏ qua.", recordId);
             ack(record);
             return;
         }
@@ -47,20 +56,44 @@ public class EventQdrantConsumer implements StreamListener<String, MapRecord<Str
                 recordId, eventId, action);
 
         try {
-            if ("DELETE".equalsIgnoreCase(action)) {
-                qdrantClientService.deleteEvent(eventId);
-            } else {
-                Event event = eventRepository.findEventByIdForDetails(eventId);
-                if (event == null || event.getDeletedAt() != null || event.getStatus() != EventStatus.PUBLISHED) {
-                    log.info("[QDRANT-CONSUMER] Event {} không tồn tại hoặc không ở trạng thái PUBLISHED. Xóa khỏi Qdrant.", eventId);
-                    qdrantClientService.deleteEvent(eventId);
-                } else {
-                    qdrantClientService.upsertEvent(event);
-                }
-            }
+            IdempotencyExecutionResult result = consumerIdempotencyService.executeIdempotently(
+                    CONSUMER_GROUP,
+                    outboxId,
+                    LOCK_TIMEOUT,
+                    COMPLETED_TTL,
+                    () -> {
+                        if ("DELETE".equalsIgnoreCase(action)) {
+                            qdrantClientService.deleteEvent(eventId);
+                        } else {
+                            Event event = eventRepository.findEventByIdForDetails(eventId);
+                            if (event == null || event.getDeletedAt() != null
+                                    || event.getStatus() != EventStatus.PUBLISHED) {
+                                log.info(
+                                        "[QDRANT-CONSUMER] Event {} không tồn tại hoặc không ở trạng thái PUBLISHED. Xóa khỏi Qdrant.",
+                                        eventId);
+                                qdrantClientService.deleteEvent(eventId);
+                            } else {
+                                qdrantClientService.upsertEvent(event);
+                            }
+                        }
+                    });
 
-            ack(record);
-            log.info("[QDRANT-CONSUMER] Xử lý và ACK thành công record={} (eventId={})", recordId, eventId);
+            switch (result) {
+                case EXECUTED -> {
+                    ack(record);
+                    log.info("[QDRANT-CONSUMER] Xử lý và ACK thành công record={}, outboxId={} (eventId={})",
+                            recordId, outboxId, eventId);
+                }
+                case ALREADY_COMPLETED -> {
+                    log.info(
+                            "[QDRANT-CONSUMER] Message eventId={} (outboxId={}) đã xử lý trước đó. Bỏ qua và ACK record={}",
+                            eventId, outboxId, recordId);
+                    ack(record);
+                }
+                case IN_PROGRESS -> log.warn(
+                        "[QDRANT-CONSUMER] Message eventId={} (outboxId={}) đang được worker khác xử lý. Bỏ qua record={}",
+                        eventId, outboxId, recordId);
+            }
 
         } catch (Exception e) {
             log.error("[QDRANT-CONSUMER] Xử lý thất bại record={} (eventId={}): {}",
@@ -80,4 +113,3 @@ public class EventQdrantConsumer implements StreamListener<String, MapRecord<Str
         }
     }
 }
-

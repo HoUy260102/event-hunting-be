@@ -2,8 +2,10 @@ package com.example.event.component;
 
 import com.example.event.config.RedisStreamConfig;
 import com.example.event.constant.EventStatus;
+import com.example.event.constant.IdempotencyExecutionResult;
 import com.example.event.entity.Event;
 import com.example.event.repository.EventRepository;
+import com.example.event.service.ConsumerIdempotencyService;
 import com.example.event.service.QdrantClientService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -17,6 +19,7 @@ import org.springframework.data.redis.connection.stream.RecordId;
 import org.springframework.data.redis.core.StreamOperations;
 import org.springframework.data.redis.core.StringRedisTemplate;
 
+import java.time.Duration;
 import java.util.Collections;
 import java.util.Map;
 
@@ -37,6 +40,9 @@ class EventQdrantConsumerTest {
 
     @Mock
     private StreamOperations<String, Object, Object> streamOperations;
+
+    @Mock
+    private ConsumerIdempotencyService consumerIdempotencyService;
 
     @InjectMocks
     private EventQdrantConsumer eventQdrantConsumer;
@@ -68,7 +74,7 @@ class EventQdrantConsumerTest {
         String eventId = "01HP7Z9XYZABCDEF1234567890";
         MapRecord<String, String, String> record = MapRecord.create(
                 RedisStreamConfig.EVENT_QDRANT_STREAM_KEY,
-                Map.of("eventId", eventId, "action", "UPSERT")
+                Map.of("eventId", eventId, "action", "UPSERT", "_outboxId", "outbox-q1")
         ).withId(RecordId.of("2-0"));
 
         Event event = new Event();
@@ -76,6 +82,12 @@ class EventQdrantConsumerTest {
         event.setStatus(EventStatus.PUBLISHED);
 
         when(eventRepository.findEventByIdForDetails(eventId)).thenReturn(event);
+        when(consumerIdempotencyService.executeIdempotently(
+                eq("EVENT_QDRANT_SYNC"), eq("outbox-q1"), eq(Duration.ofMinutes(2)), eq(Duration.ofDays(1)), any()))
+                .thenAnswer(inv -> {
+                    ((Runnable) inv.getArgument(4)).run();
+                    return IdempotencyExecutionResult.EXECUTED;
+                });
 
         eventQdrantConsumer.onMessage(record);
 
@@ -90,14 +102,41 @@ class EventQdrantConsumerTest {
         String eventId = "01HP7Z9XYZABCDEF1234567890";
         MapRecord<String, String, String> record = MapRecord.create(
                 RedisStreamConfig.EVENT_QDRANT_STREAM_KEY,
-                Map.of("eventId", eventId, "action", "DELETE")
+                Map.of("eventId", eventId, "action", "DELETE", "_outboxId", "outbox-q3")
         ).withId(RecordId.of("3-0"));
+
+        when(consumerIdempotencyService.executeIdempotently(
+                eq("EVENT_QDRANT_SYNC"), eq("outbox-q3"), eq(Duration.ofMinutes(2)), eq(Duration.ofDays(1)), any()))
+                .thenAnswer(inv -> {
+                    ((Runnable) inv.getArgument(4)).run();
+                    return IdempotencyExecutionResult.EXECUTED;
+                });
 
         eventQdrantConsumer.onMessage(record);
 
         verify(qdrantClientService).deleteEvent(eventId);
         verify(streamOperations).acknowledge(eq(RedisStreamConfig.EVENT_QDRANT_STREAM_KEY),
                 eq(RedisStreamConfig.EVENT_QDRANT_GROUP_NAME), eq(RecordId.of("3-0")));
+    }
+
+    @Test
+    @DisplayName("Should skip Qdrant call and ACK when ALREADY_COMPLETED")
+    void testOnMessage_AlreadyCompleted_Ack() {
+        String eventId = "01HP7Z9XYZABCDEF1234567890";
+        MapRecord<String, String, String> record = MapRecord.create(
+                RedisStreamConfig.EVENT_QDRANT_STREAM_KEY,
+                Map.of("eventId", eventId, "action", "UPSERT", "_outboxId", "outbox-q4")
+        ).withId(RecordId.of("4-0"));
+
+        when(consumerIdempotencyService.executeIdempotently(
+                eq("EVENT_QDRANT_SYNC"), eq("outbox-q4"), eq(Duration.ofMinutes(2)), eq(Duration.ofDays(1)), any()))
+                .thenReturn(IdempotencyExecutionResult.ALREADY_COMPLETED);
+
+        eventQdrantConsumer.onMessage(record);
+
+        verifyNoInteractions(qdrantClientService, eventRepository);
+        verify(streamOperations).acknowledge(eq(RedisStreamConfig.EVENT_QDRANT_STREAM_KEY),
+                eq(RedisStreamConfig.EVENT_QDRANT_GROUP_NAME), eq(RecordId.of("4-0")));
     }
 }
 

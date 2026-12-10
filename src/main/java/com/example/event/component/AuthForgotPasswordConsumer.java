@@ -1,6 +1,8 @@
 package com.example.event.component;
 
 import com.example.event.config.RedisStreamConfig;
+import com.example.event.constant.IdempotencyExecutionResult;
+import com.example.event.service.ConsumerIdempotencyService;
 import com.example.event.service.MailService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -18,11 +20,9 @@ public class AuthForgotPasswordConsumer implements StreamListener<String, MapRec
 
     private final MailService mailService;
     private final StringRedisTemplate stringRedisTemplate;
+    private final ConsumerIdempotencyService consumerIdempotencyService;
 
-    private static final String IDEMPOTENCY_KEY_FORMAT = "idempotency:email:auth-forgot:%s:%s";
-    private static final String STATUS_PROCESSING = "PROCESSING";
-    private static final String STATUS_SENT = "SENT";
-
+    private static final String CONSUMER_GROUP = "AUTH_FORGOT_PASSWORD";
     private static final Duration LOCK_TIMEOUT = Duration.ofMinutes(1);
     private static final Duration COMPLETED_TTL = Duration.ofMinutes(15);
 
@@ -31,60 +31,44 @@ public class AuthForgotPasswordConsumer implements StreamListener<String, MapRec
         String recordId = record.getId().getValue();
         log.info("[AUTH-FORGOT-CONSUMER] Bắt đầu xử lý gửi email OTP record={}", recordId);
 
-        String idempotencyKey = null;
-        
         try {
             String email = record.getValue().get("email");
             String otp = record.getValue().get("otp");
+            String outboxId = record.getValue().get("_outboxId");
 
-            if (email == null || otp == null) {
-                log.warn("[AUTH-FORGOT-CONSUMER] Thiếu trường dữ liệu trong record {}, tiến hành ACK.", recordId);
+            if (email == null || otp == null || outboxId == null
+                    || email.isBlank() || otp.isBlank() || outboxId.isBlank()) {
+                log.warn("[AUTH-FORGOT-CONSUMER] Thiếu trường dữ liệu hoặc _outboxId trong record {}, tiến hành ACK.", recordId);
                 ack(record);
                 return;
             }
 
-            idempotencyKey = String.format(IDEMPOTENCY_KEY_FORMAT, email, otp);
+            IdempotencyExecutionResult result = consumerIdempotencyService.executeIdempotently(
+                    CONSUMER_GROUP,
+                    outboxId,
+                    LOCK_TIMEOUT,
+                    COMPLETED_TTL,
+                    () -> mailService.sendForgotPasswordOtp(email, otp)
+            );
 
-            // Kiểm tra Idempotency bằng atomic SETNX
-            Boolean acquired = stringRedisTemplate.opsForValue()
-                    .setIfAbsent(idempotencyKey, STATUS_PROCESSING, LOCK_TIMEOUT);
-
-            if (Boolean.FALSE.equals(acquired)) {
-                String currentStatus = stringRedisTemplate.opsForValue().get(idempotencyKey);
-                if (STATUS_SENT.equals(currentStatus)) {
-                    log.info("[AUTH-FORGOT-CONSUMER] Email OTP cho email={} với OTP={} đã được gửi thành công trước đó. Bỏ qua và ACK record={}",
-                            email, otp, recordId);
+            switch (result) {
+                case EXECUTED -> {
                     ack(record);
-                    return;
-                } else if (STATUS_PROCESSING.equals(currentStatus)) {
-                    log.warn("[AUTH-FORGOT-CONSUMER] Email OTP cho email={} đang được worker khác xử lý. Bỏ qua record={}",
-                            email, recordId);
-                    return;
+                    log.info("[AUTH-FORGOT-CONSUMER] Gửi OTP thành công record={}, outboxId={} cho email={}",
+                            recordId, outboxId, email);
                 }
+                case ALREADY_COMPLETED -> {
+                    log.info("[AUTH-FORGOT-CONSUMER] Email OTP cho email={} (outboxId={}) đã được gửi thành công trước đó. Bỏ qua và ACK record={}",
+                            email, outboxId, recordId);
+                    ack(record);
+                }
+                case IN_PROGRESS -> log.warn(
+                        "[AUTH-FORGOT-CONSUMER] Email OTP cho email={} (outboxId={}) đang được worker khác xử lý. Bỏ qua record={}",
+                        email, outboxId, recordId);
             }
-
-            // Gửi mail OTP đặt lại mật khẩu
-            mailService.sendForgotPasswordOtp(email, otp);
-
-            // Đánh dấu đã gửi thành công
-            stringRedisTemplate.opsForValue().set(idempotencyKey, STATUS_SENT, COMPLETED_TTL);
-
-            // ACK sau khi gửi thành công
-            ack(record);
-            log.info("[AUTH-FORGOT-CONSUMER] Gửi OTP thành công record={} cho email={}", recordId, email);
 
         } catch (Exception e) {
             log.error("[AUTH-FORGOT-CONSUMER] Gửi OTP thất bại record={}: {}", recordId, e.getMessage(), e);
-            if (idempotencyKey != null) {
-                try {
-                    String status = stringRedisTemplate.opsForValue().get(idempotencyKey);
-                    if (STATUS_PROCESSING.equals(status)) {
-                        stringRedisTemplate.delete(idempotencyKey);
-                    }
-                } catch (Exception ex) {
-                    log.error("[AUTH-FORGOT-CONSUMER] Lỗi khi giải phóng lock idempotency cho key={}: {}", idempotencyKey, ex.getMessage());
-                }
-            }
         }
     }
 

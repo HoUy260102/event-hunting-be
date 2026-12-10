@@ -34,6 +34,7 @@ app:
     pending-hours: ${APP_CLEANUP_PENDING_HOURS:3}
     uploaded-hours: ${APP_CLEANUP_UPLOADED_HOURS:24}
     deleted-days: ${APP_CLEANUP_DELETED_DAYS:30}
+    idempotency-retention-days: ${APP_CLEANUP_IDEMPOTENCY_RETENTION_DAYS:7}
   trending:
     days-window: ${APP_TRENDING_DAYS_WINDOW:60}
   recommendation:

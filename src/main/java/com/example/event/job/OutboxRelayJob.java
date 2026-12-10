@@ -30,22 +30,20 @@ public class OutboxRelayJob {
     private final ObjectMapper objectMapper;
 
     private static final int BATCH_SIZE = 50;
+    private static final int CLEANUP_CHUNK_SIZE = 500;
+    private static final long CLEANUP_SLEEP_MS = 50L;
 
     /**
      * Định kỳ quét các message PENDING và đẩy vào Redis Stream.
-     * ShedLock đảm bảo trong cụm nhiều instance chỉ có 1 worker quét tại một thời điểm.
+     * ShedLock đảm bảo trong cụm nhiều instance chỉ có 1 worker quét tại một thời
+     * điểm.
      */
     @Scheduled(fixedDelay = 1000)
-    @SchedulerLock(
-            name = "outboxRelayJob",
-            lockAtMostFor = "PT30S",
-            lockAtLeastFor = "PT1S"
-    )
+    @SchedulerLock(name = "outboxRelayJob", lockAtMostFor = "PT30S", lockAtLeastFor = "PT1S")
     public void processOutboxMessages() {
         List<OutboxMessage> pendingMessages = outboxMessageRepository.findPendingMessages(
                 OutboxStatus.PENDING,
-                PageRequest.of(0, BATCH_SIZE)
-        );
+                PageRequest.of(0, BATCH_SIZE));
 
         if (pendingMessages.isEmpty()) {
             return;
@@ -63,8 +61,9 @@ public class OutboxRelayJob {
             // Deserialize JSON Map<String, String> để push vào Redis Stream
             Map<String, String> streamFields = objectMapper.readValue(
                     msg.getPayload(),
-                    new TypeReference<Map<String, String>>() {}
-            );
+                    new TypeReference<Map<String, String>>() {
+                    });
+            streamFields.putIfAbsent("_outboxId", msg.getId());
 
             RecordId recordId = stringRedisTemplate.opsForStream()
                     .add(msg.getDestination(), streamFields);
@@ -95,19 +94,13 @@ public class OutboxRelayJob {
         }
     }
 
-    private static final int CLEANUP_CHUNK_SIZE = 500;
-    private static final long CLEANUP_SLEEP_MS = 50L;
-
     /**
-     * Dọn dẹp các bản ghi Outbox đã COMPLETED sau 3 ngày theo từng chunk nhỏ (500 bản ghi/lần).
+     * Dọn dẹp các bản ghi Outbox đã COMPLETED sau 3 ngày theo từng chunk nhỏ (500
+     * bản ghi/lần).
      * Tránh tình trạng khóa bảng diện rộng và nghẽn I/O Database.
      */
     @Scheduled(cron = "0 0 2 * * ?")
-    @SchedulerLock(
-            name = "outboxCleanupJob",
-            lockAtMostFor = "PT2H",
-            lockAtLeastFor = "PT1M"
-    )
+    @SchedulerLock(name = "outboxCleanupJob", lockAtMostFor = "PT2H", lockAtLeastFor = "PT1M")
     public void cleanupOldOutboxMessages() {
         LocalDateTime threshold = LocalDateTime.now().minusDays(3);
         int totalDeleted = 0;
@@ -119,8 +112,7 @@ public class OutboxRelayJob {
             List<String> idsToDelete = outboxMessageRepository.findOldCompletedMessageIds(
                     OutboxStatus.COMPLETED,
                     threshold,
-                    pageable
-            );
+                    pageable);
 
             if (idsToDelete == null || idsToDelete.isEmpty()) {
                 break;
