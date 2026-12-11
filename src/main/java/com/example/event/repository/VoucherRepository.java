@@ -53,9 +53,8 @@ public interface VoucherRepository extends JpaRepository<Voucher, String>, JpaSp
                 UPDATE Voucher v
                 SET v.reservedQuantity = v.reservedQuantity - 1
                 WHERE v.id = :voucherId
-                AND v.reservedQuantity > 0 
-                AND v.deletedAt is null 
-                AND v.status = 'ACTIVE'
+                AND v.reservedQuantity > 0
+                AND v.deletedAt is null
             """)
     int decreaseReservedQuantity(@Param("voucherId") String voucherId);
 }

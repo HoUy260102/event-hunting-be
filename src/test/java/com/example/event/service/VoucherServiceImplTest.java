@@ -511,11 +511,9 @@ class VoucherServiceImplTest {
             res.setShow(sampleShow);
             res.setTotalAmount(100000L); // Nhỏ hơn minOrderValue = 200000L
 
-            when(voucherRepository.findVoucherById("voucher-123")).thenReturn(sampleVoucher);
-
             // When & Then
             AppException ex = assertThrows(AppException.class,
-                    () -> voucherService.validateVoucherForReservation("voucher-123", res));
+                    () -> voucherService.validateVoucherForReservation(sampleVoucher, res));
 
             assertEquals(ErrorCode.VOUCHER_MIN_ORDER_NOT_MET, ex.getErrorCode());
         }

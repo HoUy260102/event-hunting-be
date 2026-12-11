@@ -21,7 +21,7 @@ public interface ReservationService {
 
     ReservationDTO createReservation(ReservationReq req);
 
-    ReservationDTO findReservationAfterDiscount(String reservationId, String voucherId);
+    ReservationDTO applyVoucher(String reservationId, String voucherId);
 
     void cancelReservation(String id);
 

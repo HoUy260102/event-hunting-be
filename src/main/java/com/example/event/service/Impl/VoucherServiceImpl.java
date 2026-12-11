@@ -312,9 +312,10 @@ public class VoucherServiceImpl implements VoucherService {
     }
 
     @Override
-    public Voucher validateVoucherForReservation(String voucherId, Reservation reservation) {
-        Voucher voucher = Optional.ofNullable(voucherRepository.findVoucherById(voucherId))
-                .orElseThrow(() -> new AppException(ErrorCode.VOUCHER_NOT_FOUND));
+    public void validateVoucherForReservation(Voucher voucher, Reservation reservation) {
+        if (voucher == null) {
+            throw new AppException(ErrorCode.VOUCHER_NOT_FOUND);
+        }
 
         // 1. Validate basic voucher.
         validateVoucher(voucher);
@@ -325,13 +326,21 @@ public class VoucherServiceImpl implements VoucherService {
             String reservationShowId = reservation.getShow() != null ? reservation.getShow().getId() : null;
             if (voucherShowId == null || !voucherShowId.equals(reservationShowId))
                 throw new AppException(ErrorCode.VOUCHER_NOT_APPLICABLE);
+
+            if (voucher.getTicketTypes() != null && !voucher.getTicketTypes().isEmpty()
+                    && reservation.getItems() != null && !reservation.getItems().isEmpty()) {
+                boolean hasEligibleItem = reservation.getItems().stream()
+                        .anyMatch(item -> item.getTicketType() != null && voucher.getTicketTypes().stream()
+                                .anyMatch(tt -> tt.getId().equals(item.getTicketType().getId())));
+                if (!hasEligibleItem) {
+                    throw new AppException(ErrorCode.VOUCHER_NOT_APPLICABLE);
+                }
+            }
         }
 
         // 3. minOrderValue
         if (reservation.getTotalAmount() < voucher.getMinOrderValue())
             throw new AppException(ErrorCode.VOUCHER_MIN_ORDER_NOT_MET);
-
-        return voucher;
     }
 
     @Override
@@ -356,13 +365,20 @@ public class VoucherServiceImpl implements VoucherService {
 
     @Override
     public void reserveVoucher(String voucherId) {
+        if (voucherId == null || voucherId.isBlank()) {
+            throw new AppException(ErrorCode.VOUCHER_NOT_FOUND);
+        }
         int updated = voucherRepository.increaseReservedQuantity(voucherId);
-        if (updated == 0)
+        if (updated == 0) {
             throw new AppException(ErrorCode.VOUCHER_EXHAUSTED);
+        }
     }
 
     @Override
     public void release(String voucherId) {
+        if (voucherId == null || voucherId.isBlank()) {
+            return;
+        }
         voucherRepository.decreaseReservedQuantity(voucherId);
     }
 

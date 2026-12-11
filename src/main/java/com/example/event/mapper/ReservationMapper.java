@@ -27,6 +27,7 @@ public class ReservationMapper {
         reservationDTO.setEventId(reservation.getEvent() != null ? reservation.getEvent().getId() : null);
         reservationDTO.setShowId(reservation.getShow() != null ? reservation.getShow().getId() : null);
         reservationDTO.setUserId(reservation.getUser() != null ? reservation.getUser().getId() : null);
+        reservationDTO.setVoucherId(reservation.getVoucher() != null ? reservation.getVoucher().getId() : null);
         reservationDTO.setDiscountAmount(reservation.getDiscountAmount() != null ? reservation.getDiscountAmount() : 0L);
         reservationDTO.setFinalAmount(reservation.getFinalAmount() != null ? reservation.getFinalAmount() : reservation.getTotalAmount());
         reservationDTO.setItems(reservation.getItems()

@@ -67,6 +67,7 @@ public class UserRateLimit extends OncePerRequestFilter {
 
             // Transactional/Sensitive APIs
             put("/reservations", new RateLimitConfig(10L, 10L));
+            put("/reservations/*/voucher", new RateLimitConfig(10L, 10L));
             put("/reservations/*/cancel", new RateLimitConfig(5L, 10L));
             put("/payments/create_payment_url", new RateLimitConfig(5L, 10L));
             put("/favorites/*", new RateLimitConfig(10L, 10L));

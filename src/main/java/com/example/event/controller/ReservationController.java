@@ -32,10 +32,10 @@ public class ReservationController {
         return ResponseEntity.status(HttpStatus.CREATED).body(response);
     }
 
-    @GetMapping("/{id}/vouchers")
-    public ResponseEntity<?> findReservationAfterDiscount(@PathVariable String id,
+    @PatchMapping("/{id}/voucher")
+    public ResponseEntity<?> applyVoucher(@PathVariable String id,
             @RequestParam(required = false) String voucherId) {
-        ReservationDTO reservationDTO = reservationService.findReservationAfterDiscount(id, voucherId);
+        ReservationDTO reservationDTO = reservationService.applyVoucher(id, voucherId);
         ApiResponse response = ApiResponse.builder()
                 .data(reservationDTO)
                 .status(HttpStatus.OK.value())

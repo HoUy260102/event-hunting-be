@@ -22,7 +22,7 @@ public interface VoucherService {
     List<VoucherDTO> findVoucherByShowIdOrVoucherSystem(String showId);
 
     Page<VoucherDTO> getVouchersSearch(SearchVoucherReq req);
-    
+
     Page<VoucherDTO> getVouchersSearchForMe(SearchVoucherReq req);
 
     void deleteVoucher(String id);
@@ -31,7 +31,7 @@ public interface VoucherService {
 
     void release(String voucherId);
 
-    Voucher validateVoucherForReservation(String voucherId, Reservation reservation);
+    void validateVoucherForReservation(Voucher voucher, Reservation reservation);
 
     void validateVoucher(Voucher voucher);
 

@@ -18,6 +18,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.messaging.simp.SimpMessagingTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.io.UnsupportedEncodingException;
 import java.net.URLEncoder;
@@ -37,7 +38,6 @@ public class VNPaymentServiceImpl implements PaymentService {
     private final ReservationService reservationService;
     private final ReservationRepository reservationRepository;
     private final EventInteractionService eventInteractionService;
-    private final VoucherService voucherService;
     private final PaymentRepository paymentRepository;
     private final TicketService ticketService;
     private final SimpMessagingTemplate messagingTemplate;
@@ -45,12 +45,18 @@ public class VNPaymentServiceImpl implements PaymentService {
     private final RedisService redisService;
     private final TicketQueueService ticketQueueService;
     private final SecurityUtils securityUtils;
+    private final DistributedLockService distributedLockService;
+    private final TransactionTemplate transactionTemplate;
     private static final Map<String, String> VNPAY_MESSAGES;
-    private static final String PAYMENT_LOCK_KEY_FORMAT = "PAYMENT_LOCK:%s";
+    private static final String RESERVATION_LOCK_KEY_FORMAT = "RESERVATION_LOCK:%s";
     private static final String PAYMENT_CACHE_URL_FORMAT = "PAYMENT_URL:%s:%s";
-    private static final long LOCK_TIMEOUT_SECONDS = 10; // 10s
+    private static final long PAYMENT_LOCK_WAIT_SECONDS = 1L;
+    private static final long PAYMENT_LOCK_LEASE_SECONDS = 10L;
     private static final long PAYMENT_EXPIRY_BUFFER_SECONDS = 90; // Hết hạn thanh toán sớm hơn Reservation 90s để chống
                                                                   // race condition
+
+    private record PaymentCreationResult(String paymentUrl, String cacheUrlKey, long effectiveTtl, boolean fromCache) {
+    }
 
     static {
         Map<String, String> tempMap = new HashMap<>();
@@ -77,45 +83,68 @@ public class VNPaymentServiceImpl implements PaymentService {
 
     /**
      * Tạo URL thanh toán VNPay kèm cơ chế Idempotency chống trùng lặp.
-     * Sử dụng Redis Distributed Lock + TTL động theo thời gian hết hạn của đơn giữ
-     * chỗ0 (Reservation).
+     * Sử dụng Redisson Distributed Lock + DB Pessimistic Lock + Cache TTL động theo thời hạn đơn.
      */
     @Override
-    @Transactional
     public String createPaymentUrl(ReservationDTO reservationDTO, HttpServletRequest httpRequest) {
-        String reservationId = reservationDTO.getId();
-        LocalDateTime now = LocalDateTime.now();
-
-        // Chuẩn hóa dữ liệu voucher từ Client (tránh lỗi chuỗi rỗng "")
-        String requestVoucherId = (reservationDTO.getVoucherId() != null && !reservationDTO.getVoucherId().isBlank())
-                ? reservationDTO.getVoucherId().trim()
-                : null;
-        reservationDTO.setVoucherId(requestVoucherId);
-
-        Reservation reservation = Optional.ofNullable(reservationRepository.findReservationById(reservationId))
-                .orElseThrow(() -> {
-                    log.warn("[PAYMENT] User {} | Reservation {} không tìm thấy được đơn đặt.",
-                            reservationDTO.getUserId(), reservationId);
-                    return new AppException(ErrorCode.RESERVATION_NOT_FOUND);
-                });
-
-        // Kiểm tra nghiêm ngặt: Chỉ duy nhất chủ nhân đơn hàng mới được tạo link thanh
-        // toán
         String currentUserId = securityUtils.getCurrentUserId();
         if (currentUserId == null) {
             throw new AppException(ErrorCode.UNAUTHENTICATED);
         }
-        if (!currentUserId.equals(reservation.getUser().getId())) {
+
+        String reservationId = reservationDTO.getId();
+        String clientIpAddress = vnPayUtil.getIpAddress(httpRequest);
+        String lockKey = String.format(RESERVATION_LOCK_KEY_FORMAT, reservationId);
+
+        PaymentCreationResult result = distributedLockService.executeWithLock(
+                lockKey,
+                PAYMENT_LOCK_WAIT_SECONDS,
+                PAYMENT_LOCK_LEASE_SECONDS,
+                ErrorCode.DUPLICATE_PAYMENT_REQUEST_IN_PROGRESS,
+                () -> transactionTemplate.execute(
+                        status -> createPaymentInTransaction(reservationId, currentUserId, clientIpAddress)));
+
+        if (result == null) {
+            log.error("[PAYMENT] Kết quả tạo Payment URL bị null bất thường | ReservationId={} | UserId={}",
+                    reservationId, currentUserId);
+            throw new AppException(ErrorCode.SYSTEM_ERROR);
+        }
+
+        if (!result.fromCache()) {
+            try {
+                redisService.set(result.cacheUrlKey(), result.paymentUrl(), result.effectiveTtl());
+            } catch (Exception e) {
+                log.warn("[PAYMENT] Không thể lưu cache PAYMENT_URL cho reservation {}: {}", reservationId, e.getMessage());
+            }
+        }
+
+        return result.paymentUrl();
+    }
+
+    private PaymentCreationResult createPaymentInTransaction(
+            String reservationId,
+            String currentUserId,
+            String clientIpAddress) {
+        LocalDateTime now = LocalDateTime.now();
+
+        Reservation reservation = Optional.ofNullable(reservationRepository.findReservationByIdForUpdate(reservationId))
+                .orElseThrow(() -> {
+                    log.warn("[PAYMENT] User {} | Reservation {} không tìm thấy được đơn đặt.",
+                            currentUserId, reservationId);
+                    return new AppException(ErrorCode.RESERVATION_NOT_FOUND);
+                });
+
+        // Kiểm tra nghiêm ngặt: Chỉ duy nhất chủ nhân đơn hàng mới được tạo link thanh toán
+        if (reservation.getUser() == null || !currentUserId.equals(reservation.getUser().getId())) {
             log.warn("[PAYMENT] User {} cố tình tạo thanh toán cho đơn của User {}", currentUserId,
-                    reservation.getUser().getId());
+                    reservation.getUser() != null ? reservation.getUser().getId() : null);
             throw new AppException(ErrorCode.ACCESS_DENIED);
         }
 
-        // validate dữ liệu reservation;
+        // Validate dữ liệu reservation
         reservationService.validateReservationForPayment(reservation);
 
-        // Tính thời gian hết hạn thanh toán (sớm hơn reservation 90s để có buffer xử lý
-        // callback an toàn)
+        // Tính thời gian hết hạn thanh toán (sớm hơn reservation 90s để chống race condition callback)
         LocalDateTime paymentExpiresAt = reservation.getExpiresAt().minusSeconds(PAYMENT_EXPIRY_BUFFER_SECONDS);
         long remainingPaymentSeconds = java.time.Duration.between(now, paymentExpiresAt).getSeconds();
         if (remainingPaymentSeconds <= 0) {
@@ -124,69 +153,25 @@ public class VNPaymentServiceImpl implements PaymentService {
             throw new AppException(ErrorCode.RESERVATION_EXPIRED);
         }
 
-        // VNPay URL có hạn tối đa 15 phút, lấy min giữa thời gian thanh toán còn lại và
-        // 15 phút
+        // Kiểm tra cache theo (reservationId, version) sau khi đã xác thực chủ sở hữu và trạng thái hợp lệ
+        long version = reservation.getVersion() != null ? reservation.getVersion() : 0L;
+        String cacheUrlKey = String.format(PAYMENT_CACHE_URL_FORMAT, reservationId, version);
+        String cachedPaymentUrl = redisService.get(cacheUrlKey, String.class);
+        if (cachedPaymentUrl != null) {
+            log.info("[PAYMENT] Idempotent hit | ReservationId={} | Version={} | Trả về URL trong cache",
+                    reservationId, version);
+            return new PaymentCreationResult(cachedPaymentUrl, cacheUrlKey, 0L, true);
+        }
+
+        // VNPay URL có hạn tối đa 15 phút, lấy min giữa thời gian thanh toán còn lại và 15 phút
         long effectiveTtl = Math.min(remainingPaymentSeconds, 15 * 60L);
 
-        // 1. Tầng Distributed Lock theo reservationId (Server tự sinh, dùng UUID token
-        // để giải phóng an toàn)
-        String lockKey = String.format(PAYMENT_LOCK_KEY_FORMAT, reservationId);
-        String lockValue = UUID.randomUUID().toString();
-        boolean acquired = redisService.setIfAbsent(lockKey, lockValue, LOCK_TIMEOUT_SECONDS);
-        if (!acquired) {
-            log.warn("[PAYMENT] Request trùng lặp đang được xử lý | ReservationId={}", reservationId);
-            throw new AppException(ErrorCode.DUPLICATE_PAYMENT_REQUEST_IN_PROGRESS);
-        }
+        // Tạo hoặc cập nhật payment theo số tiền đã được chốt sẵn trên Reservation
+        Payment payment = Optional.ofNullable(findPaymentAndUpdate(reservation))
+                .orElseGet(() -> createNewPayment(reservation, now));
 
-        try {
-            // 2. Tầng Cache URL theo cặp (reservationId, voucherId)
-            String voucherKeyPart = (requestVoucherId != null) ? requestVoucherId : "NONE";
-            String cacheUrlKey = String.format(PAYMENT_CACHE_URL_FORMAT, reservationId, voucherKeyPart);
-
-            String currentVoucherId = (reservation.getVoucher() != null) ? reservation.getVoucher().getId() : null;
-            boolean isSameVoucher = Objects.equals(currentVoucherId, requestVoucherId);
-
-            // Kiểm tra cache: Nếu DB đang ở đúng voucher này VÀ Redis có sẵn URL -> trả về
-            // ngay
-            if (isSameVoucher) {
-                String cachedPaymentUrl = redisService.get(cacheUrlKey, String.class);
-                if (cachedPaymentUrl != null) {
-                    log.info("[PAYMENT] Idempotent hit | ReservationId={} | Voucher={} | Trả về URL trong cache",
-                            reservationId, voucherKeyPart);
-                    return cachedPaymentUrl;
-                }
-            }
-
-            // Nếu voucher thay đổi hoặc chưa có cache:
-            log.info("[PAYMENT] Xử lý áp voucher và tạo URL mới | ReservationId={} | OldVoucher={} | NewVoucher={}",
-                    reservationId, currentVoucherId, requestVoucherId);
-
-            // Xử lý áp dụng/thay đổi voucher
-            handleVoucherChange(reservation, reservationDTO);
-
-            // Tạo hoặc cập nhật payment
-            Payment payment = Optional.ofNullable(findPaymentAndUpdate(reservation))
-                    .orElseGet(() -> createNewPayment(reservation, now));
-
-            // Tạo VNPay URL
-            String paymentUrl = buildPaymentUrl(payment, httpRequest);
-
-            // Dọn dẹp cache của voucher cũ nếu có đổi voucher
-            if (!isSameVoucher) {
-                String oldVoucherPart = (currentVoucherId != null) ? currentVoucherId : "NONE";
-                redisService.del(String.format(PAYMENT_CACHE_URL_FORMAT, reservationId, oldVoucherPart));
-            }
-
-            // Lưu cache mới
-            redisService.set(cacheUrlKey, paymentUrl, effectiveTtl);
-            return paymentUrl;
-        } finally {
-            // Giải phóng lock an toàn chỉ khi lockValue khớp với token của request hiện tại
-            String currentLockValue = redisService.get(lockKey, String.class);
-            if (lockValue.equals(currentLockValue)) {
-                redisService.del(lockKey);
-            }
-        }
+        String paymentUrl = buildPaymentUrl(payment, clientIpAddress);
+        return new PaymentCreationResult(paymentUrl, cacheUrlKey, effectiveTtl, false);
     }
 
     /**
@@ -441,14 +426,13 @@ public class VNPaymentServiceImpl implements PaymentService {
      * Xây dựng URL thanh toán VNPay kèm các tham số cấu hình, thời gian hết hạn và
      * chữ ký số SHA-512.
      */
-    private String buildPaymentUrl(Payment payment, HttpServletRequest httpRequest) {
+    private String buildPaymentUrl(Payment payment, String clientIpAddress) {
         String version = "2.1.0";
         String command = "pay";
         String orderType = "other";
         // Số tiền theo quy định của VNPay cần nhân với 100
         long amount = payment.getFinalAmount() * 100;
         String transactionReference = payment.getId() + "_" + System.currentTimeMillis();
-        String clientIpAddress = vnPayUtil.getIpAddress(httpRequest);
         String terminalCode = vnPayConfig.getVnpTmnCode();
 
         Map<String, String> params = new HashMap<>();
@@ -525,87 +509,6 @@ public class VNPaymentServiceImpl implements PaymentService {
         payment.setExpiresAt(reservation.getExpiresAt().minusSeconds(PAYMENT_EXPIRY_BUFFER_SECONDS));
         paymentRepository.save(payment);
         return payment;
-    }
-
-    /**
-     * Xử lý logic thay đổi voucher: kiểm tra tính hợp lệ, giữ số lượng voucher,
-     * tính lại chiết khấu và hoàn tác nếu lỗi.
-     */
-    private void handleVoucherChange(Reservation reservation, ReservationDTO dto) {
-        Voucher currentVoucher = reservation.getVoucher();
-        String newVoucherId = dto.getVoucherId();
-
-        // Trường hợp 1: Không có voucher cũ lẫn mới, không làm gì
-        if (newVoucherId == null && currentVoucher == null)
-            return;
-
-        // Trường hợp 2: Bỏ voucher đang áp dụng
-        if (newVoucherId == null) {
-            log.info("[VOUCHER] Reservation {} | Bỏ voucher {}", reservation.getId(), currentVoucher.getId());
-            voucherService.release(currentVoucher.getId());
-            reservationService.resetDiscount(reservation);
-            return;
-        }
-
-        // Trường hợp 3: Áp dụng voucher mới
-        Voucher newVoucher = null;
-        boolean isReservedIncreased = false;
-
-        try {
-            boolean isSameVoucher = currentVoucher != null
-                    && currentVoucher.getId().equals(newVoucherId);
-
-            if (isSameVoucher) {
-                // Trường hợp 3a: Cùng voucher → chỉ tính lại chiết khấu, không thay đổi số
-                // lượng giữ chỗ (reservedQty)
-                newVoucher = currentVoucher;
-                log.info("[VOUCHER] Reservation {} | Giữ nguyên voucher {}, recalculate",
-                        reservation.getId(), newVoucherId);
-            } else {
-                // Trường hợp 3b: Voucher mới khác cũ → kiểm tra hợp lệ và giữ số lượng voucher
-                // mới trước
-                newVoucher = voucherService.validateVoucherForReservation(newVoucherId, reservation);
-                voucherService.reserveVoucher(newVoucherId);
-                isReservedIncreased = true;
-                log.info("[VOUCHER] Reservation {} | Đổi sang voucher {}", reservation.getId(), newVoucherId);
-            }
-
-            // Server tự tính chiết khấu — không tin tưởng số liệu từ client gửi lên
-            ReservationDTO calculated = reservationService.calculateDiscount(reservation, newVoucher);
-
-            // So sánh với client để ghi log cảnh báo nếu có bất thường
-            verifyClientAmount(dto, calculated, reservation.getId());
-
-            // Áp dụng chiết khấu vào Database
-            reservationService.applyDiscount(reservation, newVoucher, calculated);
-
-            // Giải phóng voucher cũ sau khi áp dụng thành công voucher mới
-            if (!isSameVoucher && currentVoucher != null) {
-                voucherService.release(currentVoucher.getId());
-            }
-
-        } catch (Exception e) {
-            // Hoàn tác: nếu đã tăng số lượng giữ chỗ của voucher mới thì hoàn lại khi gặp
-            // lỗi
-            if (isReservedIncreased && newVoucher != null) {
-                voucherService.release(newVoucher.getId());
-                log.warn("[VOUCHER] Rollback reservedQuantity voucher {} do lỗi: {}",
-                        newVoucherId, e.getMessage());
-            }
-            throw e;
-        }
-    }
-
-    /**
-     * So sánh số tiền client tính với số tiền server tính toán để phát hiện bất
-     * thường nếu có.
-     */
-    private void verifyClientAmount(ReservationDTO dto, ReservationDTO calculated, String reservationId) {
-        if (dto.getFinalAmount() != null
-                && !dto.getFinalAmount().equals(calculated.getFinalAmount())) {
-            log.warn("[PAYMENT] Price mismatch | Reservation {} | client={} server={}",
-                    reservationId, dto.getFinalAmount(), calculated.getFinalAmount());
-        }
     }
 
 }

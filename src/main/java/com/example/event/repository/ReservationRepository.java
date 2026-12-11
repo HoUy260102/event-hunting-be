@@ -6,8 +6,12 @@ import com.example.event.projection.AnalyticsOverviewProjection;
 import com.example.event.projection.TicketTierDistributionProjection;
 import com.example.event.projection.TopShowProjection;
 import com.example.event.projection.TopCustomerProjection;
+import jakarta.persistence.LockModeType;
+import jakarta.persistence.QueryHint;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.JpaSpecificationExecutor;
+import org.springframework.data.jpa.repository.Lock;
+import org.springframework.data.jpa.repository.QueryHints;
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
@@ -41,6 +45,11 @@ public interface ReservationRepository
     Reservation findReservationSummaryByIdForAll(@Param("reservationId") String reservationId);
 
     Reservation findReservationById(String id);
+
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @QueryHints(@QueryHint(name = "jakarta.persistence.lock.timeout", value = "3000"))
+    @Query("select r from Reservation r where r.id = :id")
+    Reservation findReservationByIdForUpdate(@Param("id") String id);
 
     java.util.Optional<Reservation> findByCode(String code);
 

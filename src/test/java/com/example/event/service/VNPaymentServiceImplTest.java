@@ -25,9 +25,12 @@ import org.mockito.junit.jupiter.MockitoExtension;
 import org.mockito.junit.jupiter.MockitoSettings;
 import org.mockito.quality.Strictness;
 import org.springframework.messaging.simp.SimpMessagingTemplate;
+import org.springframework.transaction.support.TransactionCallback;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.LocalDateTime;
 import java.util.*;
+import java.util.function.Supplier;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.*;
@@ -51,8 +54,6 @@ class VNPaymentServiceImplTest {
     @Mock
     private EventInteractionService eventInteractionService;
     @Mock
-    private VoucherService voucherService;
-    @Mock
     private PaymentRepository paymentRepository;
     @Mock
     private TicketService ticketService;
@@ -66,6 +67,10 @@ class VNPaymentServiceImplTest {
     private TicketQueueService ticketQueueService;
     @Mock
     private SecurityUtils securityUtils;
+    @Mock
+    private DistributedLockService distributedLockService;
+    @Mock
+    private TransactionTemplate transactionTemplate;
     @Mock
     private HttpServletRequest httpRequest;
 
@@ -117,6 +122,10 @@ class VNPaymentServiceImplTest {
         when(vnPayConfig.getVnpReturnUrl()).thenReturn("http://localhost:3000/payment/callback");
         when(vnPayUtil.getIpAddress(any())).thenReturn("127.0.0.1");
         when(vnPayUtil.hmacSHA512(anyString(), anyString())).thenReturn("mockedSecureHash");
+        when(distributedLockService.executeWithLock(anyString(), anyLong(), anyLong(), any(ErrorCode.class), any(Supplier.class)))
+                .thenAnswer(inv -> ((Supplier<?>) inv.getArgument(4)).get());
+        when(transactionTemplate.execute(any(TransactionCallback.class)))
+                .thenAnswer(inv -> ((TransactionCallback<?>) inv.getArgument(0)).doInTransaction(null));
     }
 
     @Nested
@@ -129,7 +138,7 @@ class VNPaymentServiceImplTest {
             // Given
             ReservationDTO dto = new ReservationDTO();
             dto.setId("res-999");
-            when(reservationRepository.findReservationById("res-999")).thenReturn(null);
+            when(reservationRepository.findReservationByIdForUpdate("res-999")).thenReturn(null);
 
             // When & Then
             AppException ex = assertThrows(AppException.class, () ->
@@ -144,7 +153,6 @@ class VNPaymentServiceImplTest {
             // Given
             ReservationDTO dto = new ReservationDTO();
             dto.setId("res-123");
-            when(reservationRepository.findReservationById("res-123")).thenReturn(sampleReservation);
             when(securityUtils.getCurrentUserId()).thenReturn(null);
 
             // When & Then
@@ -152,6 +160,7 @@ class VNPaymentServiceImplTest {
                     paymentService.createPaymentUrl(dto, httpRequest));
 
             assertEquals(ErrorCode.UNAUTHENTICATED, ex.getErrorCode());
+            verify(distributedLockService, never()).executeWithLock(anyString(), anyLong(), anyLong(), any(), any(Supplier.class));
         }
 
         @Test
@@ -160,7 +169,7 @@ class VNPaymentServiceImplTest {
             // Given
             ReservationDTO dto = new ReservationDTO();
             dto.setId("res-123");
-            when(reservationRepository.findReservationById("res-123")).thenReturn(sampleReservation);
+            when(reservationRepository.findReservationByIdForUpdate("res-123")).thenReturn(sampleReservation);
             when(securityUtils.getCurrentUserId()).thenReturn("other-user-999");
 
             // When & Then
@@ -178,7 +187,7 @@ class VNPaymentServiceImplTest {
             dto.setId("res-123");
             // Chỉ còn 30 giây (nhỏ hơn buffer 90s)
             sampleReservation.setExpiresAt(LocalDateTime.now().plusSeconds(30));
-            when(reservationRepository.findReservationById("res-123")).thenReturn(sampleReservation);
+            when(reservationRepository.findReservationByIdForUpdate("res-123")).thenReturn(sampleReservation);
 
             // When & Then
             AppException ex = assertThrows(AppException.class, () ->
@@ -193,8 +202,13 @@ class VNPaymentServiceImplTest {
             // Given
             ReservationDTO dto = new ReservationDTO();
             dto.setId("res-123");
-            when(reservationRepository.findReservationById("res-123")).thenReturn(sampleReservation);
-            when(redisService.setIfAbsent(startsWith("PAYMENT_LOCK:"), anyString(), anyLong())).thenReturn(false);
+            when(distributedLockService.executeWithLock(
+                    eq("RESERVATION_LOCK:res-123"),
+                    anyLong(),
+                    anyLong(),
+                    eq(ErrorCode.DUPLICATE_PAYMENT_REQUEST_IN_PROGRESS),
+                    any(Supplier.class)))
+                    .thenThrow(new AppException(ErrorCode.DUPLICATE_PAYMENT_REQUEST_IN_PROGRESS));
 
             // When & Then
             AppException ex = assertThrows(AppException.class, () ->
@@ -209,13 +223,9 @@ class VNPaymentServiceImplTest {
             // Given
             ReservationDTO dto = new ReservationDTO();
             dto.setId("res-123");
-            dto.setVoucherId(null);
-            sampleReservation.setVoucher(null);
 
-            when(reservationRepository.findReservationById("res-123")).thenReturn(sampleReservation);
-            when(redisService.setIfAbsent(startsWith("PAYMENT_LOCK:"), anyString(), anyLong())).thenReturn(true);
-            when(redisService.get(eq("PAYMENT_LOCK:res-123"), eq(String.class))).thenAnswer(inv -> "sample-lock-token");
-            when(redisService.get(startsWith("PAYMENT_URL:"), eq(String.class)))
+            when(reservationRepository.findReservationByIdForUpdate("res-123")).thenReturn(sampleReservation);
+            when(redisService.get("PAYMENT_URL:res-123:0", String.class))
                     .thenReturn("https://sandbox.vnpayment.vn/cached-payment-url");
 
             // When
@@ -224,21 +234,19 @@ class VNPaymentServiceImplTest {
             // Then
             assertEquals("https://sandbox.vnpayment.vn/cached-payment-url", url);
             verify(paymentRepository, never()).save(any());
+            verify(redisService, never()).set(anyString(), any(), anyLong());
         }
 
         @Test
-        @DisplayName("Tạo payment URL mới thành công khi chưa áp dụng voucher")
-        void createPaymentUrl_Success_WithoutVoucher_CreatesNewPayment() {
+        @DisplayName("Tạo payment URL mới thành công từ finalAmount trên Reservation")
+        void createPaymentUrl_Success_CreatesNewPayment() {
             // Given
             ReservationDTO dto = new ReservationDTO();
             dto.setId("res-123");
-            dto.setVoucherId(null);
-            sampleReservation.setVoucher(null);
             sampleReservation.setPayment(null);
 
-            when(reservationRepository.findReservationById("res-123")).thenReturn(sampleReservation);
-            when(redisService.setIfAbsent(startsWith("PAYMENT_LOCK:"), anyString(), anyLong())).thenReturn(true);
-            when(redisService.get(startsWith("PAYMENT_URL:"), eq(String.class))).thenReturn(null);
+            when(reservationRepository.findReservationByIdForUpdate("res-123")).thenReturn(sampleReservation);
+            when(redisService.get("PAYMENT_URL:res-123:0", String.class)).thenReturn(null);
 
             // When
             String url = paymentService.createPaymentUrl(dto, httpRequest);
@@ -248,97 +256,62 @@ class VNPaymentServiceImplTest {
             assertTrue(url.contains("vnp_Amount=50000000")); // 500k * 100
             assertTrue(url.contains("vnp_SecureHash=mockedSecureHash"));
             verify(paymentRepository, times(1)).save(any(Payment.class));
-            verify(redisService).set(startsWith("PAYMENT_URL:res-123:NONE"), eq(url), anyLong());
+            verify(redisService).set(eq("PAYMENT_URL:res-123:0"), eq(url), anyLong());
         }
 
         @Test
-        @DisplayName("Áp dụng voucher mới -> validate, reserve voucher, tính discount và tạo URL")
-        void createPaymentUrl_Success_WithNewVoucher() {
+        @DisplayName("Reservation đã được áp voucher trước đó -> tạo URL với finalAmount sau giảm")
+        void createPaymentUrl_Success_WithPreAppliedDiscount() {
             // Given
             ReservationDTO dto = new ReservationDTO();
             dto.setId("res-123");
-            dto.setVoucherId("voucher-promo");
-            sampleReservation.setVoucher(null);
+            sampleReservation.setPayment(null);
+            sampleReservation.setTotalAmount(500000L);
+            sampleReservation.setDiscountAmount(50000L);
+            sampleReservation.setFinalAmount(450000L);
 
-            Voucher newVoucher = new Voucher();
-            newVoucher.setId("voucher-promo");
-
-            ReservationDTO calculatedDTO = new ReservationDTO();
-            calculatedDTO.setTotalAmount(500000L);
-            calculatedDTO.setDiscountAmount(50000L);
-            calculatedDTO.setFinalAmount(450000L);
-
-            when(reservationRepository.findReservationById("res-123")).thenReturn(sampleReservation);
-            when(redisService.setIfAbsent(startsWith("PAYMENT_LOCK:"), anyString(), anyLong())).thenReturn(true);
-            when(voucherService.validateVoucherForReservation("voucher-promo", sampleReservation)).thenReturn(newVoucher);
-            when(reservationService.calculateDiscount(sampleReservation, newVoucher)).thenReturn(calculatedDTO);
-
-            // Khi applyDiscount được gọi, cập nhật finalAmount trên sampleReservation
-            doAnswer(invocation -> {
-                sampleReservation.setFinalAmount(450000L);
-                sampleReservation.setDiscountAmount(50000L);
-                return null;
-            }).when(reservationService).applyDiscount(eq(sampleReservation), eq(newVoucher), any());
+            when(reservationRepository.findReservationByIdForUpdate("res-123")).thenReturn(sampleReservation);
+            when(redisService.get("PAYMENT_URL:res-123:0", String.class)).thenReturn(null);
 
             // When
             String url = paymentService.createPaymentUrl(dto, httpRequest);
 
             // Then
             assertNotNull(url);
-            verify(voucherService).validateVoucherForReservation("voucher-promo", sampleReservation);
-            verify(voucherService).reserveVoucher("voucher-promo");
-            verify(reservationService).applyDiscount(eq(sampleReservation), eq(newVoucher), eq(calculatedDTO));
-            verify(paymentRepository, times(1)).save(any(Payment.class));
+            assertTrue(url.contains("vnp_Amount=45000000")); // 450k * 100
+            ArgumentCaptor<Payment> paymentCaptor = ArgumentCaptor.forClass(Payment.class);
+            verify(paymentRepository, times(1)).save(paymentCaptor.capture());
+            assertEquals(450000L, paymentCaptor.getValue().getFinalAmount());
+            assertEquals(50000L, paymentCaptor.getValue().getDiscountAmount());
         }
 
         @Test
-        @DisplayName("Lỗi khi áp dụng voucher mới -> tự động rollback release voucher")
-        void createPaymentUrl_VoucherChangeFails_RollsBackVoucher() {
+        @DisplayName("Đã có Payment PENDING nhưng Reservation vừa đổi voucher -> cập nhật lại số tiền Payment và tạo URL mới")
+        void createPaymentUrl_ExistingPayment_UpdatesAmountFromReservation() {
             // Given
             ReservationDTO dto = new ReservationDTO();
             dto.setId("res-123");
-            dto.setVoucherId("voucher-promo");
-            sampleReservation.setVoucher(null);
+            sampleReservation.setVersion(2L);
+            sampleReservation.setTotalAmount(500000L);
+            sampleReservation.setDiscountAmount(100000L);
+            sampleReservation.setFinalAmount(400000L);
+            sampleReservation.setPayment(samplePayment); // Payment cũ đang 500k
 
-            Voucher newVoucher = new Voucher();
-            newVoucher.setId("voucher-promo");
-
-            when(reservationRepository.findReservationById("res-123")).thenReturn(sampleReservation);
-            when(redisService.setIfAbsent(startsWith("PAYMENT_LOCK:"), anyString(), anyLong())).thenReturn(true);
-            when(voucherService.validateVoucherForReservation("voucher-promo", sampleReservation)).thenReturn(newVoucher);
-            doNothing().when(voucherService).reserveVoucher("voucher-promo");
-            when(reservationService.calculateDiscount(any(), any()))
-                    .thenThrow(new RuntimeException("Calculation database error"));
-
-            // When & Then
-            assertThrows(RuntimeException.class, () ->
-                    paymentService.createPaymentUrl(dto, httpRequest));
-
-            // Phải gọi rollback release voucher
-            verify(voucherService).release("voucher-promo");
-        }
-
-        @Test
-        @DisplayName("Hủy bỏ voucher đang dùng -> release voucher cũ và resetDiscount")
-        void createPaymentUrl_RemoveExistingVoucher_ReleasesOldVoucher() {
-            // Given
-            ReservationDTO dto = new ReservationDTO();
-            dto.setId("res-123");
-            dto.setVoucherId(null);
-
-            Voucher oldVoucher = new Voucher();
-            oldVoucher.setId("old-voucher-123");
-            sampleReservation.setVoucher(oldVoucher);
-
-            when(reservationRepository.findReservationById("res-123")).thenReturn(sampleReservation);
-            when(redisService.setIfAbsent(startsWith("PAYMENT_LOCK:"), anyString(), anyLong())).thenReturn(true);
+            when(reservationRepository.findReservationByIdForUpdate("res-123")).thenReturn(sampleReservation);
+            when(redisService.get("PAYMENT_URL:res-123:0", String.class))
+                    .thenReturn("https://sandbox.vnpayment.vn/old-cached-url");
+            when(redisService.get("PAYMENT_URL:res-123:2", String.class)).thenReturn(null);
 
             // When
-            paymentService.createPaymentUrl(dto, httpRequest);
+            String url = paymentService.createPaymentUrl(dto, httpRequest);
 
             // Then
-            verify(voucherService).release("old-voucher-123");
-            verify(reservationService).resetDiscount(sampleReservation);
+            assertNotNull(url);
+            assertTrue(url.contains("vnp_Amount=40000000")); // 400k * 100
+            assertEquals(400000L, samplePayment.getFinalAmount());
+            assertEquals(100000L, samplePayment.getDiscountAmount());
+            verify(paymentRepository, times(1)).save(samplePayment);
+            verify(redisService).set(eq("PAYMENT_URL:res-123:2"), eq(url), anyLong());
         }
     }
 
