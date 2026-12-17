@@ -1,6 +1,6 @@
 package com.example.event.service.Impl;
 
-import com.example.event.component.TicketEmailProducer;
+import com.example.event.producer.TicketEmailProducer;
 import com.example.event.config.VNPayConfig;
 import com.example.event.config.security.SecurityUtils;
 import com.example.event.constant.*;

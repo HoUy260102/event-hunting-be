@@ -40,4 +40,10 @@ public interface ShowService {
     void restoreShow(String id);
 
     List<ShowDTO> findDeletedShowsByEventId(String eventId);
+
+    void warmUpMissingShowStockKeys(String showId);
+
+    int warmUpUpcomingShowsStockToRedis(int leadDays);
+
+    int syncAllActiveShowsStockToRedis();
 }

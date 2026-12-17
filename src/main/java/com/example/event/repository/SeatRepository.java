@@ -84,6 +84,23 @@ public interface SeatRepository extends JpaRepository<Seat, String> {
     @Modifying(clearAutomatically = true)
     @Query("""
                 UPDATE Seat s
+                SET s.status = 'HOLD',
+                    s.reservedBy.id = :userId,
+                    s.holdExpiresAt = :expiresAt,
+                    s.updatedBy = :userId,
+                    s.updatedAt = :now
+                WHERE s.id IN :seatIds
+                  AND s.status = 'AVAILABLE'
+                  AND s.deletedAt IS NULL
+            """)
+    int holdSeats(@Param("seatIds") List<String> seatIds,
+            @Param("userId") String userId,
+            @Param("expiresAt") LocalDateTime expiresAt,
+            @Param("now") LocalDateTime now);
+
+    @Modifying(clearAutomatically = true)
+    @Query("""
+                UPDATE Seat s
                 SET s.status = 'AVAILABLE',
                     s.reservedBy = null,
                     s.holdExpiresAt = null,

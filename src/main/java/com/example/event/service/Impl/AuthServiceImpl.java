@@ -1,7 +1,7 @@
 package com.example.event.service.Impl;
 
-import com.example.event.component.AuthForgotPasswordProducer;
-import com.example.event.component.AuthVerifyEmailProducer;
+import com.example.event.producer.AuthForgotPasswordProducer;
+import com.example.event.producer.AuthVerifyEmailProducer;
 import com.example.event.config.security.SecurityUtils;
 import com.example.event.config.security.jwt.JwtUtils;
 import com.example.event.config.security.jwt.RefreshTokenUtils;

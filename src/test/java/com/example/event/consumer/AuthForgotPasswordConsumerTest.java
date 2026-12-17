@@ -1,4 +1,4 @@
-package com.example.event.component;
+package com.example.event.consumer;
 
 import com.example.event.config.RedisStreamConfig;
 import com.example.event.constant.IdempotencyExecutionResult;
@@ -23,7 +23,7 @@ import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
 @ExtendWith(MockitoExtension.class)
-class AuthVerifyEmailConsumerTest {
+class AuthForgotPasswordConsumerTest {
 
     @Mock
     private MailService mailService;
@@ -38,7 +38,7 @@ class AuthVerifyEmailConsumerTest {
     private ConsumerIdempotencyService consumerIdempotencyService;
 
     @InjectMocks
-    private AuthVerifyEmailConsumer authVerifyEmailConsumer;
+    private AuthForgotPasswordConsumer authForgotPasswordConsumer;
 
     @BeforeEach
     void setUp() {
@@ -46,61 +46,64 @@ class AuthVerifyEmailConsumerTest {
     }
 
     @Test
-    @DisplayName("Should send verify email and ACK when EXECUTED using _outboxId")
+    @DisplayName("Should send OTP email and ACK when EXECUTED using _outboxId")
     void onMessage_Executed_Ack() {
         MapRecord<String, String, String> record = MapRecord.create(
-                RedisStreamConfig.AUTH_STREAM_KEY,
-                Map.of("email", "a@example.com", "verifyToken", "tok-123", "_outboxId", "outbox-v1")
+                RedisStreamConfig.FORGOT_PASSWORD_STREAM_KEY,
+                Map.of("email", "a@example.com", "otp", "654321", "_outboxId", "outbox-f1")
         ).withId(RecordId.of("1-0"));
 
         when(consumerIdempotencyService.executeIdempotently(
-                eq("AUTH_VERIFY_EMAIL"), eq("outbox-v1"), eq(Duration.ofMinutes(2)), eq(Duration.ofHours(24)), any()))
+                eq("AUTH_FORGOT_PASSWORD"), eq("outbox-f1"), eq(Duration.ofMinutes(1)), eq(Duration.ofMinutes(15)), any()))
                 .thenAnswer(inv -> {
                     ((Runnable) inv.getArgument(4)).run();
                     return IdempotencyExecutionResult.EXECUTED;
                 });
 
-        authVerifyEmailConsumer.onMessage(record);
+        authForgotPasswordConsumer.onMessage(record);
 
-        verify(mailService).registerUser("tok-123", "a@example.com");
+        verify(mailService).sendForgotPasswordOtp("a@example.com", "654321");
         verify(streamOperations).acknowledge(
-                RedisStreamConfig.AUTH_STREAM_KEY, RedisStreamConfig.AUTH_GROUP_NAME, RecordId.of("1-0"));
+                RedisStreamConfig.FORGOT_PASSWORD_STREAM_KEY,
+                RedisStreamConfig.FORGOT_PASSWORD_GROUP_NAME,
+                RecordId.of("1-0"));
     }
 
     @Test
     @DisplayName("Should skip sending and ACK when ALREADY_COMPLETED")
     void onMessage_AlreadyCompleted_Ack() {
         MapRecord<String, String, String> record = MapRecord.create(
-                RedisStreamConfig.AUTH_STREAM_KEY,
-                Map.of("email", "a@example.com", "verifyToken", "tok-123", "_outboxId", "outbox-v2")
+                RedisStreamConfig.FORGOT_PASSWORD_STREAM_KEY,
+                Map.of("email", "a@example.com", "otp", "654321", "_outboxId", "outbox-f2")
         ).withId(RecordId.of("2-0"));
 
         when(consumerIdempotencyService.executeIdempotently(
-                eq("AUTH_VERIFY_EMAIL"), eq("outbox-v2"), eq(Duration.ofMinutes(2)), eq(Duration.ofHours(24)), any()))
+                eq("AUTH_FORGOT_PASSWORD"), eq("outbox-f2"), eq(Duration.ofMinutes(1)), eq(Duration.ofMinutes(15)), any()))
                 .thenReturn(IdempotencyExecutionResult.ALREADY_COMPLETED);
 
-        authVerifyEmailConsumer.onMessage(record);
+        authForgotPasswordConsumer.onMessage(record);
 
         verifyNoInteractions(mailService);
         verify(streamOperations).acknowledge(
-                RedisStreamConfig.AUTH_STREAM_KEY, RedisStreamConfig.AUTH_GROUP_NAME, RecordId.of("2-0"));
+                RedisStreamConfig.FORGOT_PASSWORD_STREAM_KEY,
+                RedisStreamConfig.FORGOT_PASSWORD_GROUP_NAME,
+                RecordId.of("2-0"));
     }
 
     @Test
-    @DisplayName("Should not ACK when IN_PROGRESS")
-    void onMessage_InProgress_NoAck() {
+    @DisplayName("Should not ACK when execution throws exception")
+    void onMessage_Failure_NoAck() {
         MapRecord<String, String, String> record = MapRecord.create(
-                RedisStreamConfig.AUTH_STREAM_KEY,
-                Map.of("email", "a@example.com", "verifyToken", "tok-123", "_outboxId", "outbox-v3")
+                RedisStreamConfig.FORGOT_PASSWORD_STREAM_KEY,
+                Map.of("email", "a@example.com", "otp", "654321", "_outboxId", "outbox-f3")
         ).withId(RecordId.of("3-0"));
 
         when(consumerIdempotencyService.executeIdempotently(
-                eq("AUTH_VERIFY_EMAIL"), eq("outbox-v3"), eq(Duration.ofMinutes(2)), eq(Duration.ofHours(24)), any()))
-                .thenReturn(IdempotencyExecutionResult.IN_PROGRESS);
+                eq("AUTH_FORGOT_PASSWORD"), eq("outbox-f3"), eq(Duration.ofMinutes(1)), eq(Duration.ofMinutes(15)), any()))
+                .thenThrow(new RuntimeException("SMTP error"));
 
-        authVerifyEmailConsumer.onMessage(record);
+        authForgotPasswordConsumer.onMessage(record);
 
-        verifyNoInteractions(mailService);
         verify(streamOperations, never()).acknowledge(anyString(), anyString(), any(RecordId.class));
     }
 }

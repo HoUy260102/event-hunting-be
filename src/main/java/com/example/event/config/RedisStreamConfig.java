@@ -1,9 +1,10 @@
 package com.example.event.config;
 
-import com.example.event.component.AuthForgotPasswordConsumer;
-import com.example.event.component.AuthVerifyEmailConsumer;
-import com.example.event.component.EventQdrantConsumer;
-import com.example.event.component.TicketEmailConsumer;
+import com.example.event.consumer.AuthForgotPasswordConsumer;
+import com.example.event.consumer.AuthVerifyEmailConsumer;
+import com.example.event.consumer.EventQdrantConsumer;
+import com.example.event.consumer.ReservationInventoryConsumer;
+import com.example.event.consumer.TicketEmailConsumer;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.boot.ApplicationRunner;
@@ -43,6 +44,10 @@ public class RedisStreamConfig {
     public static final String EVENT_QDRANT_STREAM_KEY = "stream:event-qdrant-sync";
     public static final String EVENT_QDRANT_GROUP_NAME = "event-qdrant-group";
     public static final String EVENT_QDRANT_CONSUMER_NAME = "event-qdrant-consumer-1";
+
+    public static final String RESERVATION_INVENTORY_STREAM_KEY = "stream:reservation-inventory";
+    public static final String RESERVATION_INVENTORY_GROUP_NAME = "reservation-inventory-group";
+    public static final String RESERVATION_INVENTORY_CONSUMER_NAME = "reservation-inventory-consumer-1";
 
     @Bean(destroyMethod = "stop")
     public StreamMessageListenerContainer<String, MapRecord<String, String, String>> ticketStreamContainer(
@@ -247,6 +252,52 @@ public class RedisStreamConfig {
             // 4. Khởi động
             eventQdrantStreamContainer.start();
             log.info("[QDRANT-STREAM] StreamMessageListenerContainer đã được khởi động");
+        };
+    }
+
+    @Bean(destroyMethod = "stop")
+    public StreamMessageListenerContainer<String, MapRecord<String, String, String>> reservationInventoryStreamContainer(
+            RedisConnectionFactory factory) {
+
+        StreamMessageListenerContainerOptions<String, MapRecord<String, String, String>> opts = StreamMessageListenerContainerOptions
+                .<String, MapRecord<String, String, String>>builder()
+                .pollTimeout(Duration.ofSeconds(1))
+                .serializer(new StringRedisSerializer())
+                .errorHandler(t -> log.warn("[RESERVATION-STREAM] Kết nối Redis gián đoạn, đang tự động kết nối lại: {}", t.getMessage()))
+                .build();
+
+        return StreamMessageListenerContainer.create(factory, opts);
+    }
+
+    @Bean
+    public ApplicationRunner reservationInventoryStreamInit(
+            StringRedisTemplate stringRedisTemplate,
+            StreamMessageListenerContainer<String, MapRecord<String, String, String>> reservationInventoryStreamContainer,
+            ReservationInventoryConsumer reservationInventoryConsumer) {
+
+        return args -> {
+            if (!Boolean.TRUE.equals(stringRedisTemplate.hasKey(RESERVATION_INVENTORY_STREAM_KEY))) {
+                Map<String, String> body = new HashMap<>();
+                body.put("_init", "1");
+                stringRedisTemplate.opsForStream().add(RESERVATION_INVENTORY_STREAM_KEY, body);
+                log.info("[RESERVATION-STREAM] Đã tạo stream '{}'", RESERVATION_INVENTORY_STREAM_KEY);
+            }
+
+            try {
+                stringRedisTemplate.opsForStream()
+                        .createGroup(RESERVATION_INVENTORY_STREAM_KEY, ReadOffset.from("0-0"), RESERVATION_INVENTORY_GROUP_NAME);
+                log.info("[RESERVATION-STREAM] Đã tạo consumer group '{}'", RESERVATION_INVENTORY_GROUP_NAME);
+            } catch (Exception e) {
+                log.info("[RESERVATION-STREAM] Consumer group '{}' đã tồn tại — OK", RESERVATION_INVENTORY_GROUP_NAME);
+            }
+
+            reservationInventoryStreamContainer.receive(
+                    Consumer.from(RESERVATION_INVENTORY_GROUP_NAME, RESERVATION_INVENTORY_CONSUMER_NAME),
+                    StreamOffset.create(RESERVATION_INVENTORY_STREAM_KEY, ReadOffset.lastConsumed()),
+                    reservationInventoryConsumer);
+
+            reservationInventoryStreamContainer.start();
+            log.info("[RESERVATION-STREAM] StreamMessageListenerContainer đã được khởi động");
         };
     }
 }

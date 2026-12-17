@@ -1,6 +1,6 @@
 package com.example.event.service.Impl;
 
-import com.example.event.component.EventQdrantProducer;
+import com.example.event.producer.EventQdrantProducer;
 import com.example.event.config.security.SecurityUtils;
 import com.example.event.constant.*;
 import com.example.event.dto.*;

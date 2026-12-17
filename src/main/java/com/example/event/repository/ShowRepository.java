@@ -1,5 +1,6 @@
 package com.example.event.repository;
 
+import com.example.event.constant.EventStatus;
 import com.example.event.constant.ShowStatus;
 import com.example.event.dto.ShowRegistryDTO;
 import com.example.event.entity.Show;
@@ -22,6 +23,26 @@ public interface ShowRepository extends JpaRepository<Show, String> {
   List<Show> findByEvent_IdAndDeletedAtIsNotNull(String eventId);
 
   Show findShowById(String id);
+
+  @Query("SELECT s FROM Show s WHERE s.deletedAt IS NULL AND s.status IN :statuses AND s.endTime > :now")
+  List<Show> findActiveShowsForReconciliation(
+          @Param("statuses") List<ShowStatus> statuses,
+          @Param("now") LocalDateTime now);
+
+  @Query("""
+          SELECT s FROM Show s
+          WHERE s.deletedAt IS NULL
+            AND s.event.deletedAt IS NULL
+            AND s.event.status = :eventStatus
+            AND s.status IN :statuses
+            AND s.endTime > :now
+            AND s.startTime <= :horizon
+          """)
+  List<Show> findShowsStartingWithinHorizon(
+          @Param("statuses") List<ShowStatus> statuses,
+          @Param("eventStatus") EventStatus eventStatus,
+          @Param("now") LocalDateTime now,
+          @Param("horizon") LocalDateTime horizon);
 
   @Query("""
           SELECT s FROM Show s

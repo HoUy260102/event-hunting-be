@@ -30,8 +30,8 @@ public class ReservationCleanupJob {
     @Transactional
     public void cleanupExpiredReservations() {
         LocalDateTime now = LocalDateTime.now();
-        List<Reservation> reservations = reservationRepository.findAllByStatusAndExpiresAtBefore(
-                ReservationStatus.PENDING,
+        List<Reservation> reservations = reservationRepository.findAllByStatusInAndExpiresAtBefore(
+                List.of(ReservationStatus.PENDING, ReservationStatus.WAITING_INVENTORY),
                 now,
                 PageRequest.of(0, BATCH_SIZE, Sort.by(Sort.Order.asc("expiresAt"), Sort.Order.asc("id"))));
         if (reservations.isEmpty()) {

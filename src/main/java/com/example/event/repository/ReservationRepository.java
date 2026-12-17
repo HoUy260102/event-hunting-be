@@ -24,6 +24,9 @@ public interface ReservationRepository
     List<Reservation> findAllByStatusAndExpiresAtBefore(
             ReservationStatus status, LocalDateTime expiresAt, Pageable pageable);
 
+    List<Reservation> findAllByStatusInAndExpiresAtBefore(
+            List<ReservationStatus> statuses, LocalDateTime expiresAt, Pageable pageable);
+
     @Query("""
                 select r from Reservation r
                 left join fetch r.items

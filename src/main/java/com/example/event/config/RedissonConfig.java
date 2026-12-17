@@ -23,6 +23,12 @@ public class RedissonConfig {
     @Value("${redis.ssl:false}")
     private boolean ssl;
 
+    @Value("${redisson.connection-pool-size:8}")
+    private int connectionPoolSize;
+
+    @Value("${redisson.connection-minimum-idle-size:2}")
+    private int connectionMinimumIdleSize;
+
     @Bean(destroyMethod = "shutdown")
     public RedissonClient redissonClient() {
         Config config = new Config();
@@ -34,8 +40,8 @@ public class RedissonConfig {
                 .setAddress(address)
                 .setConnectTimeout(10000)
                 .setTimeout(10000)
-                .setConnectionMinimumIdleSize(2)
-                .setConnectionPoolSize(8);
+                .setConnectionMinimumIdleSize(connectionMinimumIdleSize)
+                .setConnectionPoolSize(connectionPoolSize);
 
         if (password != null && !password.trim().isEmpty()) {
             serverConfig.setPassword(password.trim());

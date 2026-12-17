@@ -1,4 +1,4 @@
-package com.example.event.component;
+package com.example.event.consumer;
 
 import com.example.event.config.RedisStreamConfig;
 import com.example.event.constant.IdempotencyExecutionResult;
@@ -16,30 +16,29 @@ import java.time.Duration;
 @Slf4j
 @Component
 @RequiredArgsConstructor
-public class AuthVerifyEmailConsumer implements StreamListener<String, MapRecord<String, String, String>> {
+public class AuthForgotPasswordConsumer implements StreamListener<String, MapRecord<String, String, String>> {
 
     private final MailService mailService;
     private final StringRedisTemplate stringRedisTemplate;
     private final ConsumerIdempotencyService consumerIdempotencyService;
 
-    private static final String CONSUMER_GROUP = "AUTH_VERIFY_EMAIL";
-    private static final Duration LOCK_TIMEOUT = Duration.ofMinutes(2);
-    private static final Duration COMPLETED_TTL = Duration.ofHours(24);
+    private static final String CONSUMER_GROUP = "AUTH_FORGOT_PASSWORD";
+    private static final Duration LOCK_TIMEOUT = Duration.ofMinutes(1);
+    private static final Duration COMPLETED_TTL = Duration.ofMinutes(15);
 
     @Override
     public void onMessage(MapRecord<String, String, String> record) {
         String recordId = record.getId().getValue();
-        log.info("[AUTH-CONSUMER] Bắt đầu xử lý gửi email xác thực record={}", recordId);
+        log.info("[AUTH-FORGOT-CONSUMER] Bắt đầu xử lý gửi email OTP record={}", recordId);
 
         try {
             String email = record.getValue().get("email");
-            String verifyToken = record.getValue().get("verifyToken");
+            String otp = record.getValue().get("otp");
             String outboxId = record.getValue().get("_outboxId");
 
-            if (email == null || verifyToken == null || outboxId == null
-                    || email.isBlank() || verifyToken.isBlank() || outboxId.isBlank()) {
-                log.warn("[AUTH-CONSUMER] Thiếu email, verifyToken hoặc _outboxId trong record {}, tiến hành ACK.",
-                        recordId);
+            if (email == null || otp == null || outboxId == null
+                    || email.isBlank() || otp.isBlank() || outboxId.isBlank()) {
+                log.warn("[AUTH-FORGOT-CONSUMER] Thiếu trường dữ liệu hoặc _outboxId trong record {}, tiến hành ACK.", recordId);
                 ack(record);
                 return;
             }
@@ -49,33 +48,34 @@ public class AuthVerifyEmailConsumer implements StreamListener<String, MapRecord
                     outboxId,
                     LOCK_TIMEOUT,
                     COMPLETED_TTL,
-                    () -> mailService.registerUser(verifyToken, email));
+                    () -> mailService.sendForgotPasswordOtp(email, otp)
+            );
 
             switch (result) {
                 case EXECUTED -> {
                     ack(record);
-                    log.info("[AUTH-CONSUMER] Gửi email xác thực thành công record={}, outboxId={} cho email={}",
+                    log.info("[AUTH-FORGOT-CONSUMER] Gửi OTP thành công record={}, outboxId={} cho email={}",
                             recordId, outboxId, email);
                 }
                 case ALREADY_COMPLETED -> {
-                    log.info("[AUTH-CONSUMER] Email xác thực cho token={} (outboxId={}) đã được gửi thành công trước đó. Bỏ qua và ACK record={}",
-                            verifyToken, outboxId, recordId);
+                    log.info("[AUTH-FORGOT-CONSUMER] Email OTP cho email={} (outboxId={}) đã được gửi thành công trước đó. Bỏ qua và ACK record={}",
+                            email, outboxId, recordId);
                     ack(record);
                 }
                 case IN_PROGRESS -> log.warn(
-                        "[AUTH-CONSUMER] Email xác thực cho token={} (outboxId={}) đang được worker khác xử lý. Bỏ qua record={}",
-                        verifyToken, outboxId, recordId);
+                        "[AUTH-FORGOT-CONSUMER] Email OTP cho email={} (outboxId={}) đang được worker khác xử lý. Bỏ qua record={}",
+                        email, outboxId, recordId);
             }
 
         } catch (Exception e) {
-            log.error("[AUTH-CONSUMER] Gửi email xác thực thất bại record={}: {}", recordId, e.getMessage(), e);
+            log.error("[AUTH-FORGOT-CONSUMER] Gửi OTP thất bại record={}: {}", recordId, e.getMessage(), e);
         }
     }
 
     private void ack(MapRecord<String, String, String> record) {
         stringRedisTemplate.opsForStream().acknowledge(
-                RedisStreamConfig.AUTH_STREAM_KEY,
-                RedisStreamConfig.AUTH_GROUP_NAME,
+                RedisStreamConfig.FORGOT_PASSWORD_STREAM_KEY,
+                RedisStreamConfig.FORGOT_PASSWORD_GROUP_NAME,
                 record.getId());
     }
 }

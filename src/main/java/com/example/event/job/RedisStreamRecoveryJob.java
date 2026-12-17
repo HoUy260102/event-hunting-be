@@ -1,9 +1,10 @@
 package com.example.event.job;
 
-import com.example.event.component.AuthForgotPasswordConsumer;
-import com.example.event.component.AuthVerifyEmailConsumer;
-import com.example.event.component.EventQdrantConsumer;
-import com.example.event.component.TicketEmailConsumer;
+import com.example.event.consumer.AuthForgotPasswordConsumer;
+import com.example.event.consumer.AuthVerifyEmailConsumer;
+import com.example.event.consumer.EventQdrantConsumer;
+import com.example.event.consumer.ReservationInventoryConsumer;
+import com.example.event.consumer.TicketEmailConsumer;
 import com.example.event.config.RedisStreamConfig;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -31,6 +32,7 @@ public class RedisStreamRecoveryJob {
     private final AuthVerifyEmailConsumer authVerifyEmailConsumer;
     private final AuthForgotPasswordConsumer authForgotPasswordConsumer;
     private final EventQdrantConsumer eventQdrantConsumer;
+    private final ReservationInventoryConsumer reservationInventoryConsumer;
 
     private static final int MAX_DELIVERY_COUNT = 3;
     private static final long MIN_IDLE_MINUTES = 2;
@@ -93,6 +95,20 @@ public class RedisStreamRecoveryJob {
                 RedisStreamConfig.EVENT_QDRANT_CONSUMER_NAME,
                 "[QDRANT-STREAM-RECOVERY]",
                 eventQdrantConsumer::onMessage);
+    }
+
+    /**
+     * Định kỳ quét PEL cho Reservation Inventory Stream mỗi 1 phút.
+     */
+    @Scheduled(fixedDelay = 60_000)
+    @SchedulerLock(name = "recoverReservationInventoryStreamJob", lockAtMostFor = "PT3M", lockAtLeastFor = "PT5S")
+    public void recoverReservationInventoryPendingMessages() {
+        recoverStream(
+                RedisStreamConfig.RESERVATION_INVENTORY_STREAM_KEY,
+                RedisStreamConfig.RESERVATION_INVENTORY_GROUP_NAME,
+                RedisStreamConfig.RESERVATION_INVENTORY_CONSUMER_NAME,
+                "[RESERVATION-STREAM-RECOVERY]",
+                reservationInventoryConsumer::onMessage);
     }
 
     private void recoverStream(

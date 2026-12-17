@@ -29,7 +29,7 @@ public class OutboxRelayJob {
     private final StringRedisTemplate stringRedisTemplate;
     private final ObjectMapper objectMapper;
 
-    private static final int BATCH_SIZE = 50;
+    private static final int BATCH_SIZE = 100;
     private static final int CLEANUP_CHUNK_SIZE = 500;
     private static final long CLEANUP_SLEEP_MS = 50L;
 
@@ -38,8 +38,8 @@ public class OutboxRelayJob {
      * ShedLock đảm bảo trong cụm nhiều instance chỉ có 1 worker quét tại một thời
      * điểm.
      */
-    @Scheduled(fixedDelay = 1000)
-    @SchedulerLock(name = "outboxRelayJob", lockAtMostFor = "PT30S", lockAtLeastFor = "PT1S")
+    @Scheduled(fixedDelay = 150)
+    @SchedulerLock(name = "outboxRelayJob", lockAtMostFor = "PT30S", lockAtLeastFor = "PT0S")
     public void processOutboxMessages() {
         List<OutboxMessage> pendingMessages = outboxMessageRepository.findPendingMessages(
                 OutboxStatus.PENDING,

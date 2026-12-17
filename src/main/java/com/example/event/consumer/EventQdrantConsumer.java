@@ -1,4 +1,4 @@
-package com.example.event.component;
+package com.example.event.consumer;
 
 import com.example.event.config.RedisStreamConfig;
 import com.example.event.constant.EventStatus;

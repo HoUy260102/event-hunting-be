@@ -1,4 +1,4 @@
-package com.example.event.component;
+package com.example.event.producer;
 
 import com.example.event.config.RedisStreamConfig;
 import com.example.event.service.OutboxService;
