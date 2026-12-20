@@ -8,9 +8,11 @@ import com.example.event.constant.ShowStatus;
 import com.example.event.constant.TicketTierStatus;
 import com.example.event.constant.TicketTypeStatus;
 import com.example.event.dto.ReservationDTO;
+import com.example.event.dto.ReservationSummaryDTO;
 import com.example.event.dto.request.ReservationItemReq;
 import com.example.event.dto.request.ReservationReq;
 import com.example.event.entity.Event;
+import com.example.event.entity.Payment;
 import com.example.event.entity.Reservation;
 import com.example.event.entity.Seat;
 import com.example.event.entity.Show;
@@ -19,6 +21,7 @@ import com.example.event.entity.TicketType;
 import com.example.event.entity.User;
 import com.example.event.exception.AppException;
 import com.example.event.mapper.ReservationMapper;
+import com.example.event.repository.PaymentRepository;
 import com.example.event.repository.ReservationItemRepository;
 import com.example.event.repository.ReservationRepository;
 import com.example.event.repository.SeatRepository;
@@ -64,6 +67,8 @@ class ReservationServiceImplTest {
     private ReservationRepository reservationRepository;
     @Mock
     private ReservationItemRepository reservationItemRepository;
+    @Mock
+    private PaymentRepository paymentRepository;
     @Mock
     private TicketTypeRepository ticketTypeRepository;
     @Mock
@@ -636,5 +641,29 @@ class ReservationServiceImplTest {
         verify(lockService, times(1)).lockSeats(eq(show.getId()), any(), eq(user.getId()), eq(lockToken));
         verify(reservationItemRepository, times(1)).saveAll(any());
         verify(messagingTemplate, times(1)).convertAndSend(eq("/topic/show/" + show.getId() + "/seats"), any(Object.class));
+    }
+
+    @Test
+    @DisplayName("findReservationSummaryById -> truy vấn riêng items (IN) và toàn bộ lịch sử payments cho admin rồi truyền vào mapper")
+    void findReservationSummaryById_FetchesPaymentsSeparatelyAndMaps() {
+        Reservation reservation = new Reservation();
+        reservation.setId("res-1");
+        java.util.List<com.example.event.entity.ReservationItem> items = java.util.List.of(new com.example.event.entity.ReservationItem());
+        java.util.List<Payment> payments = java.util.List.of(new Payment(), new Payment());
+        ReservationSummaryDTO expected = new ReservationSummaryDTO();
+
+        when(reservationRepository.findReservationSummaryByIdForAll("res-1")).thenReturn(reservation);
+        when(reservationItemRepository.findAllByReservationIdsWithTicketType(java.util.List.of("res-1")))
+                .thenReturn(items);
+        when(paymentRepository.findAllByReservation_IdOrderByCreatedAtDesc("res-1"))
+                .thenReturn(payments);
+        when(reservationMapper.toSummaryDto(reservation, items, payments)).thenReturn(expected);
+
+        ReservationSummaryDTO actual = reservationService.findReservationSummaryById("res-1");
+
+        assertSame(expected, actual);
+        verify(reservationItemRepository).findAllByReservationIdsWithTicketType(java.util.List.of("res-1"));
+        verify(paymentRepository).findAllByReservation_IdOrderByCreatedAtDesc("res-1");
+        verify(reservationMapper).toSummaryDto(reservation, items, payments);
     }
 }

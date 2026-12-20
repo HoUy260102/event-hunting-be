@@ -1,6 +1,7 @@
 package com.example.event.config;
 
 import com.example.event.dto.ReservationDetailDTO;
+import com.example.event.dto.ReservationSummaryDTO;
 import com.example.event.entity.Reservation;
 import org.modelmapper.ModelMapper;
 import org.modelmapper.convention.MatchingStrategies;
@@ -17,6 +18,11 @@ public class MapperConfig {
         modelMapper.typeMap(Reservation.class, ReservationDetailDTO.class)
                 .addMappings(m -> {
                     m.skip(ReservationDetailDTO::setItems);
+                });
+        modelMapper.typeMap(Reservation.class, ReservationSummaryDTO.class)
+                .addMappings(m -> {
+                    m.skip(ReservationSummaryDTO::setItems);
+                    m.skip(ReservationSummaryDTO::setPayments);
                 });
         return modelMapper;
     }

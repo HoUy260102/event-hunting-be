@@ -42,6 +42,7 @@ import java.util.stream.Collectors;
 public class ReservationServiceImpl implements ReservationService {
     private final ReservationRepository reservationRepository;
     private final ReservationItemRepository reservationItemRepository;
+    private final PaymentRepository paymentRepository;
     private final TicketTypeRepository ticketTypeRepository;
     private final TicketTierRepository ticketTierRepository;
     private final UserRepository userRepository;
@@ -68,51 +69,49 @@ public class ReservationServiceImpl implements ReservationService {
     @Override
     @Transactional(readOnly = true)
     public ReservationDetailDTO findReservationSuccessById(String id) {
-        Reservation reservation = Optional.ofNullable(reservationRepository.findReservationSummaryByIdForPaid(id))
-                .orElseThrow(() -> new AppException(ErrorCode.RESERVATION_NOT_FOUND));
-        User user = reservation.getUser();
-        if (reservation.getDeletedAt() != null) {
-            throw new AppException(ErrorCode.RESERVATION_NOT_FOUND);
-        }
-        securityUtils.canAccessThisResource(user.getId());
-        if (reservation.getStatus() != ReservationStatus.PAID) {
-            switch (reservation.getStatus()) {
-                case ReservationStatus.EXPIRED -> throw new AppException(ErrorCode.RESERVATION_EXPIRED);
-                case ReservationStatus.CANCELLED -> throw new AppException(ErrorCode.RESERVATION_EXPIRED);
-                case ReservationStatus.PENDING -> throw new AppException(ErrorCode.RESERVATION_PENDING);
-                default -> throw new AppException(ErrorCode.RESERVATION_NOT_FOUND);
-            }
-        }
-        return reservationMapper.toDetailDto(reservation);
+        Reservation reservation = findPaidAndAuthorizedReservation(id);
+        List<ReservationItem> items = reservationItemRepository.findAllByReservationIdsWithTicketType(List.of(id));
+        return reservationMapper.toDetailDto(reservation, items);
     }
 
     @Override
     @Transactional(readOnly = true)
     public ReservationSummaryDTO findReservationById(String id) {
-        Reservation reservation = Optional.ofNullable(reservationRepository.findReservationSummaryByIdForPaid(id))
-                .orElseThrow(() -> new AppException(ErrorCode.RESERVATION_NOT_FOUND));
-        User user = reservation.getUser();
-        if (reservation.getDeletedAt() != null) {
-            throw new AppException(ErrorCode.RESERVATION_NOT_FOUND);
-        }
-        securityUtils.canAccessThisResource(user.getId());
-        if (reservation.getStatus() != ReservationStatus.PAID) {
-            switch (reservation.getStatus()) {
-                case ReservationStatus.EXPIRED -> throw new AppException(ErrorCode.RESERVATION_EXPIRED);
-                case ReservationStatus.CANCELLED -> throw new AppException(ErrorCode.RESERVATION_EXPIRED);
-                case ReservationStatus.PENDING -> throw new AppException(ErrorCode.RESERVATION_PENDING);
-                default -> throw new AppException(ErrorCode.RESERVATION_NOT_FOUND);
-            }
-        }
-        return reservationMapper.toSummaryDto(reservation);
+        Reservation reservation = findPaidAndAuthorizedReservation(id);
+        List<Payment> payments = paymentRepository.findAllByReservation_IdAndStatusInOrderByCreatedAtDesc(
+                id, List.of(PaymentStatus.SUCCESS, PaymentStatus.REFUNDED));
+        List<ReservationItem> items = reservationItemRepository.findAllByReservationIdsWithTicketType(List.of(id));
+        return reservationMapper.toSummaryDto(reservation, items, payments);
     }
 
     @Transactional(readOnly = true)
     public ReservationSummaryDTO findReservationSummaryById(String id) {
         Reservation reservation = Optional.ofNullable(reservationRepository.findReservationSummaryByIdForAll(id))
                 .orElseThrow(() -> new AppException(ErrorCode.RESERVATION_NOT_FOUND));
+        List<Payment> payments = paymentRepository.findAllByReservation_IdOrderByCreatedAtDesc(id);
+        List<ReservationItem> items = reservationItemRepository.findAllByReservationIdsWithTicketType(List.of(id));
+        return reservationMapper.toSummaryDto(reservation, items, payments);
+    }
 
-        return reservationMapper.toSummaryDto(reservation);
+    @Override
+    @Transactional(readOnly = true)
+    public ReservationDTO getReservationStatus(String id) {
+        Reservation reservation = Optional.ofNullable(reservationRepository.findReservationById(id))
+                .orElseThrow(() -> new AppException(ErrorCode.RESERVATION_NOT_FOUND));
+        if (reservation.getDeletedAt() != null) {
+            throw new AppException(ErrorCode.RESERVATION_NOT_FOUND);
+        }
+        String ownerId = reservation.getUser() != null ? reservation.getUser().getId() : null;
+        if (ownerId == null) {
+            throw new AppException(ErrorCode.ACCESS_DENIED);
+        }
+        securityUtils.canAccessThisResource(ownerId);
+        return ReservationDTO.builder()
+                .id(reservation.getId())
+                .code(reservation.getCode())
+                .status(reservation.getStatus())
+                .expiresAt(reservation.getExpiresAt())
+                .build();
     }
 
     @Override
@@ -186,7 +185,8 @@ public class ReservationServiceImpl implements ReservationService {
                     String.format("Bạn cần đặt ít nhất %d vé để tiếp tục.", show.getMinOrder()));
         }
 
-        // Chặn trùng ticketTypeId trong cùng 1 request (mỗi TicketType tại 1 thời điểm chỉ có 1 TicketTier)
+        // Chặn trùng ticketTypeId trong cùng 1 request (mỗi TicketType tại 1 thời điểm
+        // chỉ có 1 TicketTier)
         Set<String> seenTypeIds = new HashSet<>();
         for (ReservationItemReq itemReq : req.getItems()) {
             if (!seenTypeIds.add(itemReq.getTicketTypeId())) {
@@ -394,28 +394,6 @@ public class ReservationServiceImpl implements ReservationService {
         }
     }
 
-    private void reserveUnassignedWithWarmUp(String showId, List<ReservationItemReq> unassignedItems) {
-        lockService.reserveUnassignedTickets(showId, unassignedItems);
-//        try {
-//            lockService.reserveUnassignedTickets(showId, unassignedItems);
-//        } catch (RuntimeException e) {
-//            if (e.getMessage() != null && e.getMessage().startsWith("ERR_MISSING_KEY")) {
-//                log.warn("[RESERVATION] Redis thiếu stock key cho show {}. Warm-up cache từ DB và thử lại.", showId);
-//                showService.warmUpMissingShowStockKeys(showId);
-//                try {
-//                    lockService.reserveUnassignedTickets(showId, unassignedItems);
-//                    return;
-//                } catch (RuntimeException retryEx) {
-//                    if (retryEx.getMessage() != null && retryEx.getMessage().startsWith("ERR_MISSING_KEY")) {
-//                        throw new AppException(ErrorCode.SHOW_SYNCING_IN_PROGRESS);
-//                    }
-//                    throw retryEx;
-//                }
-//            }
-//            throw e;
-//        }
-    }
-
     @Override
     public ReservationDTO applyVoucher(String reservationId, String voucherId) {
         String newVoucherId = (voucherId != null && !voucherId.isBlank()) ? voucherId.trim() : null;
@@ -427,64 +405,6 @@ public class ReservationServiceImpl implements ReservationService {
                 RESERVATION_LOCK_LEASE_SECONDS,
                 ErrorCode.RESERVATION_LOCK_FAILED,
                 () -> transactionTemplate.execute(status -> applyVoucherInTransaction(reservationId, newVoucherId)));
-    }
-
-    private ReservationDTO applyVoucherInTransaction(String reservationId, String newVoucherId) {
-        Reservation reservation = Optional.ofNullable(reservationRepository.findReservationByIdForUpdate(reservationId))
-                .orElseThrow(() -> new AppException(ErrorCode.RESERVATION_NOT_FOUND));
-
-        String currentUserId = securityUtils.getCurrentUserId();
-        if (currentUserId == null) {
-            throw new AppException(ErrorCode.UNAUTHENTICATED);
-        }
-        if (reservation.getUser() == null || !currentUserId.equals(reservation.getUser().getId())) {
-            log.warn("[VOUCHER] User {} cố tình áp voucher cho đơn của User {}",
-                    currentUserId, reservation.getUser() != null ? reservation.getUser().getId() : null);
-            throw new AppException(ErrorCode.ACCESS_DENIED);
-        }
-
-        if (reservation.getStatus() != ReservationStatus.PENDING) {
-            log.warn("[VOUCHER] Reservation {} có trạng thái {}, không thể áp voucher",
-                    reservationId, reservation.getStatus());
-            throw new AppException(ErrorCode.RESERVATION_NOT_PAYABLE);
-        }
-        if (LocalDateTime.now().isAfter(reservation.getExpiresAt())) {
-            log.warn("[VOUCHER] Reservation {} đã hết hạn lúc {}", reservationId, reservation.getExpiresAt());
-            throw new AppException(ErrorCode.RESERVATION_EXPIRED);
-        }
-
-        Voucher currentVoucher = reservation.getVoucher();
-        String currentVoucherId = currentVoucher != null ? currentVoucher.getId() : null;
-
-        // Idempotent: nếu chọn lại đúng voucher đang áp sẵn thì không chạm tồn kho
-        if (Objects.equals(currentVoucherId, newVoucherId)) {
-            log.info("[VOUCHER] Reservation {} | Giữ nguyên voucher {}", reservationId, newVoucherId);
-            return reservationMapper.toDto(reservation);
-        }
-
-        // Bỏ voucher đang áp dụng
-        if (newVoucherId == null) {
-            log.info("[VOUCHER] Reservation {} | Gỡ voucher {}", reservationId, currentVoucherId);
-            voucherService.release(currentVoucherId);
-            resetDiscount(reservation);
-            return reservationMapper.toDto(reservation);
-        }
-
-        // 1. Chỉ đọc & validate trước
-        Voucher newVoucher = Optional.ofNullable(voucherRepository.findVoucherById(newVoucherId))
-                .orElseThrow(() -> new AppException(ErrorCode.VOUCHER_NOT_FOUND));
-        voucherService.validateVoucherForReservation(newVoucher, reservation);
-
-        ReservationDTO calculated = calculateDiscount(reservation, newVoucher);
-
-        // 2. Sau khi hợp lệ mới đổi tồn kho & lưu DB
-        voucherService.release(currentVoucherId);
-        voucherService.reserveVoucher(newVoucherId);
-        applyDiscount(reservation, newVoucher, calculated);
-
-        log.info("[VOUCHER] Reservation {} | Áp dụng voucher {} thành công (old={})",
-                reservationId, newVoucherId, currentVoucherId);
-        return reservationMapper.toDto(reservation);
     }
 
     @Override
@@ -506,98 +426,6 @@ public class ReservationServiceImpl implements ReservationService {
         }
     }
 
-    private void doReleaseWaitingResources(Reservation reservation, LocalDateTime now, ReservationStatus status,
-            String updatedBy) {
-        String showId = reservation.getShow().getId();
-        List<ReservationItem> items = new ArrayList<>(reservation.getItems());
-        List<ReservationItem> seatedItems = items.stream()
-                .filter(item -> item.getSeat() != null)
-                .collect(Collectors.toList());
-        List<ReservationItem> unassignedItems = items.stream()
-                .filter(item -> item.getSeat() == null)
-                .collect(Collectors.toList());
-
-        reservation.setStatus(status);
-        reservation.setUpdatedBy(updatedBy);
-        reservation.setUpdatedAt(now);
-        reservationRepository.save(reservation);
-
-        String lockToken = reservation.getLockToken();
-        if (!seatedItems.isEmpty()) {
-            lockService.unlockSeatsReservationItem(showId, seatedItems, lockToken);
-        }
-        if (!unassignedItems.isEmpty()) {
-            lockService.releaseUnassignedReservationItem(showId, unassignedItems);
-        }
-        log.info("[RESERVATION] Đã giải phóng đơn WAITING_INVENTORY: id={}, status={}", reservation.getId(), status);
-    }
-
-    private void doReleaseResources(Reservation reservation, LocalDateTime now, ReservationStatus status,
-            String updatedBy) {
-        try {
-            String showId = reservation.getShow().getId();
-            Voucher voucher = reservation.getVoucher();
-            List<ReservationItem> items = new ArrayList<>(reservation.getItems());
-            // Phân loại Items
-            List<ReservationItem> seatedItems = new ArrayList<>();
-            List<ReservationItem> unassignedItems = new ArrayList<>();
-            List<String> seatCodes = new ArrayList<>();
-
-            Map<String, Integer> typeQtyMap = new TreeMap<>();
-            Map<String, Integer> tierQtyMap = new TreeMap<>();
-
-            for (ReservationItem item : items) {
-                typeQtyMap.merge(item.getTicketType().getId(), item.getQuantity(), Integer::sum);
-                tierQtyMap.merge(item.getTicketTier().getId(), item.getQuantity(), Integer::sum);
-                if (item.getSeat() != null) {
-                    seatCodes.add(item.getSeatCode());
-                    seatedItems.add(item);
-                } else {
-                    unassignedItems.add(item);
-                }
-            }
-
-            // Cập nhật Database
-            typeQtyMap.forEach((id, qty) -> ticketTypeRepository.decrementReservedQuantity(id, qty, now, updatedBy));
-            tierQtyMap.forEach((id, qty) -> ticketTierRepository.decrementReservedQuantity(id, qty, now, updatedBy));
-
-            if (!seatedItems.isEmpty()) {
-                seatRepository.releaseAllSeatsByReservation(reservation.getId(), now);
-            }
-
-            if (voucher != null) {
-                voucherRepository.decreaseReservedQuantity(voucher.getId());
-            }
-
-            String lockToken = reservation.getLockToken();
-            if (!seatedItems.isEmpty()) {
-                lockService.unlockSeatsReservationItem(showId, seatedItems, lockToken);
-            }
-            if (!unassignedItems.isEmpty()) {
-                lockService.releaseUnassignedReservationItem(showId, unassignedItems);
-            }
-            if (!seatCodes.isEmpty()) {
-                String userId = reservation.getUser() != null ? reservation.getUser().getId() : null;
-                SeatSocketDTO seatSocketDTO = SeatSocketDTO.builder()
-                        .action("UNLOCK")
-                        .userId(userId)
-                        .seatCodes(seatCodes)
-                        .build();
-                messagingTemplate.convertAndSend("/topic/show/" + showId + "/seats", seatSocketDTO);
-            }
-
-            reservation.setStatus(status);
-            reservation.setUpdatedBy(updatedBy);
-            reservation.setUpdatedAt(now);
-            reservationRepository.save(reservation);
-            log.info("[RESERVATION] Đã giải phóng xong đơn hàng: id={}, status={}", reservation.getId(), status);
-        } catch (Exception e) {
-            log.error("[RESERVATION] Lỗi nghiêm trọng khi giải phóng tài nguyên đơn hàng {}: {}", reservation.getId(),
-                    e.getMessage());
-            throw e;
-        }
-    }
-
     @Override
     public void cancelReservation(String id) {
         String lockKey = String.format(RESERVATION_LOCK_KEY_FORMAT, id);
@@ -607,116 +435,6 @@ public class ReservationServiceImpl implements ReservationService {
                 RESERVATION_LOCK_LEASE_SECONDS,
                 ErrorCode.RESERVATION_LOCK_FAILED,
                 () -> transactionTemplate.executeWithoutResult(status -> cancelReservationInTransaction(id)));
-    }
-
-    private void cancelReservationInTransaction(String id) {
-        String userId = securityUtils.getCurrentUserId();
-        if (userId == null) {
-            throw new AppException(ErrorCode.UNAUTHENTICATED);
-        }
-        LocalDateTime now = LocalDateTime.now();
-        Reservation reservation = Optional.ofNullable(reservationRepository.findReservationByIdForUpdate(id))
-                .orElseThrow(() -> {
-                    log.warn("[RESERVATION] User {} | Reservation {} không tồn tại.", userId, id);
-                    return new AppException(ErrorCode.RESERVATION_NOT_FOUND);
-                });
-        if (reservation.getUser() == null || !userId.equals(reservation.getUser().getId())) {
-            log.warn("[RESERVATION] User {} cố tình hủy đặt chỗ của User {}",
-                    userId, reservation.getUser() != null ? reservation.getUser().getId() : null);
-            throw new AppException(ErrorCode.ACCESS_DENIED);
-        }
-        if (reservation.getStatus() == ReservationStatus.PAID) {
-            log.warn("[RESERVATION] User {} | Reservation {} đã được thanh toán.", userId, id);
-            throw new AppException(ErrorCode.RESERVATION_ALREADY_PAID);
-        }
-        if (reservation.getStatus() == ReservationStatus.CANCELLED) {
-            log.warn("[RESERVATION] User {} | Reservation {} đã bị hủy trước đó.", userId, id);
-            throw new AppException(ErrorCode.RESERVATION_ALREADY_CANCELLED);
-        }
-        if (reservation.getStatus() == ReservationStatus.EXPIRED) {
-            log.warn("[RESERVATION] User {} | Reservation {} đã hết hạn.", userId, id);
-            throw new AppException(ErrorCode.RESERVATION_EXPIRED);
-        }
-        if (reservation.getStatus() == ReservationStatus.FAILED) {
-            log.warn("[RESERVATION] User {} | Reservation {} đã thất bại trước đó.", userId, id);
-            throw new AppException(ErrorCode.RESERVATION_NOT_PAYABLE);
-        }
-        log.info("[RESERVATION] User {} | Đang hủy đặt chỗ cho reservation {} (status={})",
-                userId, id, reservation.getStatus());
-        if (reservation.getStatus() == ReservationStatus.WAITING_INVENTORY) {
-            doReleaseWaitingResources(reservation, now, ReservationStatus.CANCELLED, userId);
-        } else {
-            doReleaseResources(reservation, now, ReservationStatus.CANCELLED, userId);
-        }
-    }
-
-    private void validateTicketStatusAndTime(TicketType type, TicketTier tier, LocalDateTime now) {
-        // Validate Ticket Type Status
-        if (type.getStatus() != TicketTypeStatus.ACTIVE) {
-            switch (type.getStatus()) {
-                case SUSPENDED -> throw new AppException(ErrorCode.TICKET_TYPE_SUSPENDED,
-                        String.format("Loại vé %s hiện đang tạm ngưng bán.", type.getName()));
-                case INACTIVE -> throw new AppException(ErrorCode.TICKET_TYPE_IN_ACTIVE,
-                        String.format("Loại vé %s đã ngừng hoạt động.", type.getName()));
-                default -> throw new AppException(ErrorCode.TICKET_TYPE_NOT_AVAILABLE,
-                        String.format("Loại vé %s hiện không khả dụng.", type.getName()));
-            }
-        }
-
-        // Validate Ticket Tier Status
-        if (tier.getStatus() != TicketTierStatus.ACTIVE) {
-            switch (tier.getStatus()) {
-                case SUSPENDED -> throw new AppException(ErrorCode.TICKET_TIER_SUSPENDED,
-                        String.format("Hạng vé %s hiện đang tạm ngưng bán.", tier.getName()));
-                case INACTIVE -> throw new AppException(ErrorCode.TICKET_TIER_IN_ACTIVE,
-                        String.format("Hạng vé %s đã ngừng hoạt động.", tier.getName()));
-                default -> throw new AppException(ErrorCode.TICKET_TIER_NOT_AVAILABLE,
-                        String.format("Hạng vé %s hiện không khả dụng.", tier.getName()));
-            }
-        }
-
-        boolean isStarted = tier.getSaleStartTime() == null || now.isAfter(tier.getSaleStartTime());
-        boolean isNotEnded = tier.getSaleEndTime() == null || now.isBefore(tier.getSaleEndTime());
-
-        if (!isStarted || !isNotEnded) {
-            throw new AppException(ErrorCode.TICKET_TIER_NOT_AVAILABLE,
-                    String.format("Hạng vé %s hiện không trong thời gian mở bán.", tier.getName()));
-        }
-    }
-
-    @Override
-    public void validateReservationForPayment(Reservation reservation) {
-        String resId = reservation.getId();
-
-        // 1. Reservation còn hạn không
-        if (LocalDateTime.now().isAfter(reservation.getExpiresAt())) {
-            log.warn("[RESERVATION] Xác thực thanh toán thất bại: Đơn hàng {} đã hết hạn lúc {}", resId,
-                    reservation.getExpiresAt());
-            throw new AppException(ErrorCode.RESERVATION_EXPIRED);
-        }
-
-        // 2. Trạng thái có hợp lệ để thanh toán không
-        if (reservation.getStatus() != ReservationStatus.PENDING) {
-            log.warn("[RESERVATION] Xác thực thanh toán thất bại: Đơn hàng {} có trạng thái {}, kỳ vọng PENDING", resId,
-                    reservation.getStatus());
-            throw new AppException(ErrorCode.RESERVATION_NOT_PAYABLE);
-        }
-
-        // 3. Có items không
-        if (reservation.getItems() == null || reservation.getItems().isEmpty()) {
-            log.warn("[RESERVATION] Xác thực thanh toán thất bại: Đơn hàng {} không có sản phẩm vé (empty/null)",
-                    resId);
-            throw new AppException(ErrorCode.RESERVATION_HAS_NO_ITEMS);
-        }
-
-        // 4. Số tiền hợp lệ không
-        if (reservation.getFinalAmount() <= 0) {
-            log.warn("[RESERVATION] Xác thực thanh toán thất bại: Đơn hàng {} có số tiền cuối không hợp lệ: {}", resId,
-                    reservation.getFinalAmount());
-            throw new AppException(ErrorCode.INVALID_AMOUNT);
-        }
-
-        log.info("[RESERVATION] Xác thực thanh toán thành công cho đơn hàng: {}", resId);
     }
 
     @Override
@@ -762,47 +480,6 @@ public class ReservationServiceImpl implements ReservationService {
         reservation.setFinalAmount(reservation.getTotalAmount());
         reservation.setUpdatedAt(LocalDateTime.now());
         reservationRepository.save(reservation);
-    }
-
-    private Specification<Reservation> buildSearchSpecification(SearchReservationReq req) {
-        Specification<Reservation> spec = Specification.where(ReservationSpecification.fetchShowAndEvent());
-
-        // Lọc theo Keyword (ID, ShowID hoặc EventID)
-        if (req.getKeyword() != null && !req.getKeyword().trim().isEmpty()) {
-            String keyword = req.getKeyword().trim();
-            spec = spec.and(ReservationSpecification.hasId(keyword));
-        }
-
-        // Lọc theo EventId (Nếu có truyền và không phải "")
-        if (req.getEventId() != null && !req.getEventId().trim().isEmpty()) {
-            spec = spec.and(ReservationSpecification.hasEventId(req.getEventId()));
-        }
-
-        // Lọc theo ShowId (Nếu có truyền và không phải "")
-        if (req.getShowId() != null && !req.getShowId().trim().isEmpty()) {
-            spec = spec.and(ReservationSpecification.hasShowId(req.getShowId()));
-        }
-
-        // Xử lý Trạng thái (Status)
-        String status = req.getStatus() != null ? req.getStatus().toUpperCase() : "ALL";
-        switch (status) {
-            case "DELETED":
-                spec = spec.and(ReservationSpecification.isDeleted());
-                break;
-            case "ALL":
-                spec = spec.and(ReservationSpecification.isNotDeleted());
-                break;
-            default:
-                try {
-                    ReservationStatus statusEnum = ReservationStatus.valueOf(status);
-                    spec = spec.and(ReservationSpecification.hasStatus(statusEnum))
-                            .and(ReservationSpecification.isNotDeleted());
-                } catch (IllegalArgumentException e) {
-                    spec = spec.and(ReservationSpecification.isNotDeleted());
-                }
-                break;
-        }
-        return spec;
     }
 
     @Override
@@ -898,5 +575,324 @@ public class ReservationServiceImpl implements ReservationService {
                 voucher.getId(), reservation.getId(), totalDiscount, dto.getFinalAmount());
 
         return dto;
+    }
+
+    private ReservationDTO applyVoucherInTransaction(String reservationId, String newVoucherId) {
+        Reservation reservation = Optional.ofNullable(reservationRepository.findReservationByIdForUpdate(reservationId))
+                .orElseThrow(() -> new AppException(ErrorCode.RESERVATION_NOT_FOUND));
+
+        String currentUserId = securityUtils.getCurrentUserId();
+        if (currentUserId == null) {
+            throw new AppException(ErrorCode.UNAUTHENTICATED);
+        }
+        if (reservation.getUser() == null || !currentUserId.equals(reservation.getUser().getId())) {
+            log.warn("[VOUCHER] User {} cố tình áp voucher cho đơn của User {}",
+                    currentUserId, reservation.getUser() != null ? reservation.getUser().getId() : null);
+            throw new AppException(ErrorCode.ACCESS_DENIED);
+        }
+
+        if (reservation.getStatus() != ReservationStatus.PENDING) {
+            log.warn("[VOUCHER] Reservation {} có trạng thái {}, không thể áp voucher",
+                    reservationId, reservation.getStatus());
+            throw new AppException(ErrorCode.RESERVATION_NOT_PAYABLE);
+        }
+        if (LocalDateTime.now().isAfter(reservation.getExpiresAt())) {
+            log.warn("[VOUCHER] Reservation {} đã hết hạn lúc {}", reservationId, reservation.getExpiresAt());
+            throw new AppException(ErrorCode.RESERVATION_EXPIRED);
+        }
+
+        Voucher currentVoucher = reservation.getVoucher();
+        String currentVoucherId = currentVoucher != null ? currentVoucher.getId() : null;
+
+        // Idempotent: nếu chọn lại đúng voucher đang áp sẵn thì không chạm tồn kho
+        if (Objects.equals(currentVoucherId, newVoucherId)) {
+            log.info("[VOUCHER] Reservation {} | Giữ nguyên voucher {}", reservationId, newVoucherId);
+            return reservationMapper.toDto(reservation);
+        }
+
+        // Bỏ voucher đang áp dụng
+        if (newVoucherId == null) {
+            log.info("[VOUCHER] Reservation {} | Gỡ voucher {}", reservationId, currentVoucherId);
+            voucherService.release(currentVoucherId);
+            resetDiscount(reservation);
+            return reservationMapper.toDto(reservation);
+        }
+
+        // 1. Chỉ đọc & validate trước
+        Voucher newVoucher = Optional.ofNullable(voucherRepository.findVoucherById(newVoucherId))
+                .orElseThrow(() -> new AppException(ErrorCode.VOUCHER_NOT_FOUND));
+        voucherService.validateVoucherForReservation(newVoucher, reservation);
+
+        ReservationDTO calculated = calculateDiscount(reservation, newVoucher);
+
+        // 2. Sau khi hợp lệ mới đổi tồn kho & lưu DB
+        voucherService.release(currentVoucherId);
+        voucherService.reserveVoucher(newVoucherId);
+        applyDiscount(reservation, newVoucher, calculated);
+
+        log.info("[VOUCHER] Reservation {} | Áp dụng voucher {} thành công (old={})",
+                reservationId, newVoucherId, currentVoucherId);
+        return reservationMapper.toDto(reservation);
+    }
+
+    private void doReleaseWaitingResources(Reservation reservation, LocalDateTime now, ReservationStatus status,
+            String updatedBy) {
+        String showId = reservation.getShow().getId();
+        List<ReservationItem> items = new ArrayList<>(reservation.getItems());
+        List<ReservationItem> seatedItems = items.stream()
+                .filter(item -> item.getSeat() != null)
+                .collect(Collectors.toList());
+        List<ReservationItem> unassignedItems = items.stream()
+                .filter(item -> item.getSeat() == null)
+                .collect(Collectors.toList());
+
+        reservation.setStatus(status);
+        reservation.setUpdatedBy(updatedBy);
+        reservation.setUpdatedAt(now);
+        reservationRepository.save(reservation);
+
+        String lockToken = reservation.getLockToken();
+        if (!seatedItems.isEmpty()) {
+            lockService.unlockSeatsReservationItem(showId, seatedItems, lockToken);
+        }
+        if (!unassignedItems.isEmpty()) {
+            lockService.releaseUnassignedReservationItem(showId, unassignedItems);
+        }
+        log.info("[RESERVATION] Đã giải phóng đơn WAITING_INVENTORY: id={}, status={}", reservation.getId(), status);
+    }
+
+    private Reservation findPaidAndAuthorizedReservation(String id) {
+        Reservation reservation = Optional.ofNullable(reservationRepository.findReservationSummaryByIdForPaid(id))
+                .orElseThrow(() -> new AppException(ErrorCode.RESERVATION_NOT_FOUND));
+        User user = reservation.getUser();
+        if (reservation.getDeletedAt() != null) {
+            throw new AppException(ErrorCode.RESERVATION_NOT_FOUND);
+        }
+        securityUtils.canAccessThisResource(user.getId());
+        if (reservation.getStatus() != ReservationStatus.PAID) {
+            switch (reservation.getStatus()) {
+                case ReservationStatus.EXPIRED -> throw new AppException(ErrorCode.RESERVATION_EXPIRED);
+                case ReservationStatus.CANCELLED -> throw new AppException(ErrorCode.RESERVATION_EXPIRED);
+                case ReservationStatus.PENDING -> throw new AppException(ErrorCode.RESERVATION_PENDING);
+                default -> throw new AppException(ErrorCode.RESERVATION_NOT_FOUND);
+            }
+        }
+        return reservation;
+    }
+
+    private void doReleaseResources(Reservation reservation, LocalDateTime now, ReservationStatus status,
+            String updatedBy) {
+        try {
+            String showId = reservation.getShow().getId();
+            Voucher voucher = reservation.getVoucher();
+            List<ReservationItem> items = new ArrayList<>(reservation.getItems());
+            // Phân loại Items
+            List<ReservationItem> seatedItems = new ArrayList<>();
+            List<ReservationItem> unassignedItems = new ArrayList<>();
+            List<String> seatCodes = new ArrayList<>();
+
+            Map<String, Integer> typeQtyMap = new TreeMap<>();
+            Map<String, Integer> tierQtyMap = new TreeMap<>();
+
+            for (ReservationItem item : items) {
+                typeQtyMap.merge(item.getTicketType().getId(), item.getQuantity(), Integer::sum);
+                tierQtyMap.merge(item.getTicketTier().getId(), item.getQuantity(), Integer::sum);
+                if (item.getSeat() != null) {
+                    seatCodes.add(item.getSeatCode());
+                    seatedItems.add(item);
+                } else {
+                    unassignedItems.add(item);
+                }
+            }
+
+            // Cập nhật Database
+            typeQtyMap.forEach((id, qty) -> ticketTypeRepository.decrementReservedQuantity(id, qty, now, updatedBy));
+            tierQtyMap.forEach((id, qty) -> ticketTierRepository.decrementReservedQuantity(id, qty, now, updatedBy));
+
+            if (!seatedItems.isEmpty()) {
+                seatRepository.releaseAllSeatsByReservation(reservation.getId(), now);
+            }
+
+            if (voucher != null) {
+                voucherRepository.decreaseReservedQuantity(voucher.getId());
+            }
+
+            String lockToken = reservation.getLockToken();
+            if (!seatedItems.isEmpty()) {
+                lockService.unlockSeatsReservationItem(showId, seatedItems, lockToken);
+            }
+            if (!unassignedItems.isEmpty()) {
+                lockService.releaseUnassignedReservationItem(showId, unassignedItems);
+            }
+            if (!seatCodes.isEmpty()) {
+                String userId = reservation.getUser() != null ? reservation.getUser().getId() : null;
+                SeatSocketDTO seatSocketDTO = SeatSocketDTO.builder()
+                        .action("UNLOCK")
+                        .userId(userId)
+                        .seatCodes(seatCodes)
+                        .build();
+                messagingTemplate.convertAndSend("/topic/show/" + showId + "/seats", seatSocketDTO);
+            }
+
+            PaymentStatus pendingPaymentCloseStatus = status == ReservationStatus.EXPIRED
+                    ? PaymentStatus.EXPIRED
+                    : PaymentStatus.CANCELLED;
+            int closedPaymentCount = paymentRepository.closePendingPaymentsByReservationId(
+                    reservation.getId(), pendingPaymentCloseStatus, now, updatedBy);
+            if (closedPaymentCount > 0) {
+                log.info("[RESERVATION] Đã đóng {} Payment PENDING sang {} cho đơn hàng {}",
+                        closedPaymentCount, pendingPaymentCloseStatus, reservation.getId());
+            }
+
+            reservation.setStatus(status);
+            reservation.setUpdatedBy(updatedBy);
+            reservation.setUpdatedAt(now);
+            reservationRepository.save(reservation);
+            log.info("[RESERVATION] Đã giải phóng xong đơn hàng: id={}, status={}", reservation.getId(), status);
+        } catch (Exception e) {
+            log.error("[RESERVATION] Lỗi nghiêm trọng khi giải phóng tài nguyên đơn hàng {}: {}", reservation.getId(),
+                    e.getMessage());
+            throw e;
+        }
+    }
+
+    private Specification<Reservation> buildSearchSpecification(SearchReservationReq req) {
+        Specification<Reservation> spec = Specification.where(ReservationSpecification.fetchShowAndEvent());
+
+        // Lọc theo Keyword (ID, ShowID hoặc EventID)
+        if (req.getKeyword() != null && !req.getKeyword().trim().isEmpty()) {
+            String keyword = req.getKeyword().trim();
+            spec = spec.and(ReservationSpecification.hasId(keyword));
+        }
+
+        // Lọc theo EventId (Nếu có truyền và không phải "")
+        if (req.getEventId() != null && !req.getEventId().trim().isEmpty()) {
+            spec = spec.and(ReservationSpecification.hasEventId(req.getEventId()));
+        }
+
+        // Lọc theo ShowId (Nếu có truyền và không phải "")
+        if (req.getShowId() != null && !req.getShowId().trim().isEmpty()) {
+            spec = spec.and(ReservationSpecification.hasShowId(req.getShowId()));
+        }
+
+        // Xử lý Trạng thái (Status)
+        String status = req.getStatus() != null ? req.getStatus().toUpperCase() : "ALL";
+        switch (status) {
+            case "DELETED":
+                spec = spec.and(ReservationSpecification.isDeleted());
+                break;
+            case "ALL":
+                spec = spec.and(ReservationSpecification.isNotDeleted());
+                break;
+            default:
+                try {
+                    ReservationStatus statusEnum = ReservationStatus.valueOf(status);
+                    spec = spec.and(ReservationSpecification.hasStatus(statusEnum))
+                            .and(ReservationSpecification.isNotDeleted());
+                } catch (IllegalArgumentException e) {
+                    spec = spec.and(ReservationSpecification.isNotDeleted());
+                }
+                break;
+        }
+        return spec;
+    }
+
+    private void cancelReservationInTransaction(String id) {
+        String userId = securityUtils.getCurrentUserId();
+        if (userId == null) {
+            throw new AppException(ErrorCode.UNAUTHENTICATED);
+        }
+        LocalDateTime now = LocalDateTime.now();
+        Reservation reservation = Optional.ofNullable(reservationRepository.findReservationByIdForUpdate(id))
+                .orElseThrow(() -> {
+                    log.warn("[RESERVATION] User {} | Reservation {} không tồn tại.", userId, id);
+                    return new AppException(ErrorCode.RESERVATION_NOT_FOUND);
+                });
+        if (reservation.getUser() == null || !userId.equals(reservation.getUser().getId())) {
+            log.warn("[RESERVATION] User {} cố tình hủy đặt chỗ của User {}",
+                    userId, reservation.getUser() != null ? reservation.getUser().getId() : null);
+            throw new AppException(ErrorCode.ACCESS_DENIED);
+        }
+        if (reservation.getStatus() == ReservationStatus.PAID) {
+            log.warn("[RESERVATION] User {} | Reservation {} đã được thanh toán.", userId, id);
+            throw new AppException(ErrorCode.RESERVATION_ALREADY_PAID);
+        }
+        if (reservation.getStatus() == ReservationStatus.CANCELLED) {
+            log.warn("[RESERVATION] User {} | Reservation {} đã bị hủy trước đó.", userId, id);
+            throw new AppException(ErrorCode.RESERVATION_ALREADY_CANCELLED);
+        }
+        if (reservation.getStatus() == ReservationStatus.EXPIRED) {
+            log.warn("[RESERVATION] User {} | Reservation {} đã hết hạn.", userId, id);
+            throw new AppException(ErrorCode.RESERVATION_EXPIRED);
+        }
+        if (reservation.getStatus() == ReservationStatus.FAILED) {
+            log.warn("[RESERVATION] User {} | Reservation {} đã thất bại trước đó.", userId, id);
+            throw new AppException(ErrorCode.RESERVATION_NOT_PAYABLE);
+        }
+        log.info("[RESERVATION] User {} | Đang hủy đặt chỗ cho reservation {} (status={})",
+                userId, id, reservation.getStatus());
+        if (reservation.getStatus() == ReservationStatus.WAITING_INVENTORY) {
+            doReleaseWaitingResources(reservation, now, ReservationStatus.CANCELLED, userId);
+        } else {
+            doReleaseResources(reservation, now, ReservationStatus.CANCELLED, userId);
+        }
+    }
+
+    private void validateTicketStatusAndTime(TicketType type, TicketTier tier, LocalDateTime now) {
+        // Validate Ticket Type Status
+        if (type.getStatus() != TicketTypeStatus.ACTIVE) {
+            switch (type.getStatus()) {
+                case SUSPENDED -> throw new AppException(ErrorCode.TICKET_TYPE_SUSPENDED,
+                        String.format("Loại vé %s hiện đang tạm ngưng bán.", type.getName()));
+                case INACTIVE -> throw new AppException(ErrorCode.TICKET_TYPE_IN_ACTIVE,
+                        String.format("Loại vé %s đã ngừng hoạt động.", type.getName()));
+                default -> throw new AppException(ErrorCode.TICKET_TYPE_NOT_AVAILABLE,
+                        String.format("Loại vé %s hiện không khả dụng.", type.getName()));
+            }
+        }
+
+        // Validate Ticket Tier Status
+        if (tier.getStatus() != TicketTierStatus.ACTIVE) {
+            switch (tier.getStatus()) {
+                case SUSPENDED -> throw new AppException(ErrorCode.TICKET_TIER_SUSPENDED,
+                        String.format("Hạng vé %s hiện đang tạm ngưng bán.", tier.getName()));
+                case INACTIVE -> throw new AppException(ErrorCode.TICKET_TIER_IN_ACTIVE,
+                        String.format("Hạng vé %s đã ngừng hoạt động.", tier.getName()));
+                default -> throw new AppException(ErrorCode.TICKET_TIER_NOT_AVAILABLE,
+                        String.format("Hạng vé %s hiện không khả dụng.", tier.getName()));
+            }
+        }
+
+        boolean isStarted = tier.getSaleStartTime() == null || now.isAfter(tier.getSaleStartTime());
+        boolean isNotEnded = tier.getSaleEndTime() == null || now.isBefore(tier.getSaleEndTime());
+
+        if (!isStarted || !isNotEnded) {
+            throw new AppException(ErrorCode.TICKET_TIER_NOT_AVAILABLE,
+                    String.format("Hạng vé %s hiện không trong thời gian mở bán.", tier.getName()));
+        }
+    }
+
+    private void reserveUnassignedWithWarmUp(String showId, List<ReservationItemReq> unassignedItems) {
+        lockService.reserveUnassignedTickets(showId, unassignedItems);
+        // try {
+        // lockService.reserveUnassignedTickets(showId, unassignedItems);
+        // } catch (RuntimeException e) {
+        // if (e.getMessage() != null && e.getMessage().startsWith("ERR_MISSING_KEY")) {
+        // log.warn("[RESERVATION] Redis thiếu stock key cho show {}. Warm-up cache từ
+        // DB và thử lại.", showId);
+        // showService.warmUpMissingShowStockKeys(showId);
+        // try {
+        // lockService.reserveUnassignedTickets(showId, unassignedItems);
+        // return;
+        // } catch (RuntimeException retryEx) {
+        // if (retryEx.getMessage() != null &&
+        // retryEx.getMessage().startsWith("ERR_MISSING_KEY")) {
+        // throw new AppException(ErrorCode.SHOW_SYNCING_IN_PROGRESS);
+        // }
+        // throw retryEx;
+        // }
+        // }
+        // throw e;
+        // }
     }
 }

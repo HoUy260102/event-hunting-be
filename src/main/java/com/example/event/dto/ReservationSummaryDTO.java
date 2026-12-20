@@ -1,6 +1,5 @@
 package com.example.event.dto;
 
-import com.example.event.constant.PaymentMethod;
 import com.example.event.constant.ReservationStatus;
 import com.fasterxml.jackson.annotation.JsonFormat;
 import lombok.AllArgsConstructor;
@@ -36,8 +35,9 @@ public class ReservationSummaryDTO {
     private Long discountAmount;
     private Long finalAmount;
 
-    private PaymentMethod paymentMethod;
-    private LocalDateTime paidAt;
-
+    private List<PaymentSummaryDTO> payments = new ArrayList<>();
     private List<ReservationItemDTO> items = new ArrayList<>();
+
+    @JsonFormat(pattern = "yyyy-MM-dd'T'HH:mm")
+    private LocalDateTime createdAt;
 }

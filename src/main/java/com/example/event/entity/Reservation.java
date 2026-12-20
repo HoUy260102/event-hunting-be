@@ -49,14 +49,13 @@ public class Reservation {
     private Long discountAmount = 0L;
     private Long finalAmount;
 
-
     @Enumerated(EnumType.STRING)
     private ReservationStatus status;
 
     private LocalDateTime expiresAt;
 
-    @OneToOne(mappedBy = "reservation", fetch = FetchType.LAZY)
-    private Payment payment;
+    @OneToMany(mappedBy = "reservation", fetch = FetchType.LAZY)
+    private List<Payment> payments = new ArrayList<>();
 
     @OneToMany(mappedBy = "reservation", fetch = FetchType.LAZY)
     private List<ReservationItem> items = new ArrayList<>();

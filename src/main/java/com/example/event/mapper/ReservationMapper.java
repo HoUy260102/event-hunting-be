@@ -5,6 +5,7 @@ import com.example.event.dto.ReservationDetailDTO;
 import com.example.event.dto.ReservationItemDTO;
 import com.example.event.dto.ReservationSummaryDTO;
 import com.example.event.entity.Event;
+import com.example.event.entity.Payment;
 import com.example.event.entity.Reservation;
 import com.example.event.entity.ReservationItem;
 import com.example.event.entity.Show;
@@ -14,6 +15,8 @@ import org.modelmapper.ModelMapper;
 import org.springframework.stereotype.Component;
 
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
 import java.util.stream.Collectors;
 
 @Component
@@ -21,6 +24,7 @@ import java.util.stream.Collectors;
 public class ReservationMapper {
     private final ModelMapper modelMapper;
     private final ReservationItemMapper reservationItemMapper;
+    private final PaymentMapper paymentMapper;
 
     public ReservationDTO toDto(Reservation reservation) {
         ReservationDTO reservationDTO = modelMapper.map(reservation, ReservationDTO.class);
@@ -38,6 +42,13 @@ public class ReservationMapper {
     }
 
     public ReservationDetailDTO toDetailDto(Reservation reservation) {
+        List<ReservationItem> initializedItems = Hibernate.isInitialized(reservation.getItems())
+                ? reservation.getItems()
+                : Collections.emptyList();
+        return toDetailDto(reservation, initializedItems);
+    }
+
+    public ReservationDetailDTO toDetailDto(Reservation reservation, List<ReservationItem> items) {
         ReservationDetailDTO reservationDTO = modelMapper.map(reservation, ReservationDetailDTO.class);
         Show show = reservation.getShow();
         Event event = reservation.getEvent();
@@ -51,36 +62,15 @@ public class ReservationMapper {
         reservationDTO.setTotalAmount(reservation.getTotalAmount());
         reservationDTO.setDiscountAmount(reservation.getDiscountAmount());
         reservationDTO.setFinalAmount(reservation.getFinalAmount() != null ? reservation.getFinalAmount() : reservation.getTotalAmount());
-        reservationDTO.setItems(!Hibernate.isInitialized(reservation.getItems())
-                ? new ArrayList<>() : reservation.getItems()
-                .stream()
-                .collect(Collectors.groupingBy(
-                        item -> item.getTicketType().getId(),
-                        Collectors.collectingAndThen(
-                                Collectors.toList(),
-                                list -> {
-                                    ReservationItem first = list.get(0);
-                                    return ReservationItemDTO.builder()
-                                            .ticketTypeId(first.getTicketType().getId())
-                                            .ticketTypeName(first.getTicketType().getName())
-                                            .quantity(list.stream().mapToInt(ReservationItem::getQuantity).sum())
-                                            .totalPrice(list.stream().mapToLong(ReservationItem::getTotalPrice).sum())
-                                            .discountAmount(list.stream().mapToLong(item -> item.getDiscountAmount() != null ? item.getDiscountAmount() : 0L).sum())
-                                            .finalPrice(list.stream().mapToLong(item -> item.getFinalPrice() != null ? item.getFinalPrice() : 0L).sum()).unitPrice(first.getUnitPrice())
-                                            .seatId(null)
-                                            .seatCode(null)
-                                            .seatDisplayName(null)
-                                            .build();
-                                }
-                        )
-                ))
-                .values()
-                .stream()
-                .collect(Collectors.toList()));
+        reservationDTO.setItems(groupReservationItems(items));
         return reservationDTO;
     }
 
     public ReservationSummaryDTO toSummaryDto(Reservation reservation) {
+        return toSummaryDto(reservation, Collections.emptyList(), Collections.emptyList());
+    }
+
+    public ReservationSummaryDTO toSummaryDto(Reservation reservation, List<ReservationItem> items, List<Payment> payments) {
         ReservationSummaryDTO reservationDTO = modelMapper.map(reservation, ReservationSummaryDTO.class);
         Show show = reservation.getShow();
         Event event = reservation.getEvent();
@@ -89,9 +79,20 @@ public class ReservationMapper {
         reservationDTO.setEventName(event.getName());
         reservationDTO.setEventLocation(event.getLocation());
         reservationDTO.setDiscountAmount(reservation.getDiscountAmount() != null ? reservation.getDiscountAmount() : 0L);
-        reservationDTO.setItems(!Hibernate.isInitialized(reservation.getItems())
-                ? new ArrayList<>() : reservation.getItems()
-                .stream()
+        reservationDTO.setCreatedAt(reservation.getCreatedAt());
+        reservationDTO.setItems(groupReservationItems(items));
+        List<Payment> safePayments = payments != null ? payments : Collections.emptyList();
+        reservationDTO.setPayments(safePayments.stream()
+                .map(paymentMapper::toSummaryDto)
+                .collect(Collectors.toList()));
+        return reservationDTO;
+    }
+
+    private List<ReservationItemDTO> groupReservationItems(List<ReservationItem> items) {
+        if (items == null || items.isEmpty()) {
+            return new ArrayList<>();
+        }
+        return items.stream()
                 .collect(Collectors.groupingBy(
                         item -> item.getTicketType().getId(),
                         Collectors.collectingAndThen(
@@ -115,9 +116,6 @@ public class ReservationMapper {
                 ))
                 .values()
                 .stream()
-                .collect(Collectors.toList()));
-        reservationDTO.setPaymentMethod(reservation.getPayment() == null ? null : reservation.getPayment().getMethod());
-        reservationDTO.setPaidAt(reservation.getPayment() == null ? null : reservation.getPayment().getPaidAt());
-        return reservationDTO;
+                .collect(Collectors.toList());
     }
 }

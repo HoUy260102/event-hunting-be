@@ -19,6 +19,8 @@ public interface ReservationService {
 
     ReservationSummaryDTO findReservationById(String id);
 
+    ReservationDTO getReservationStatus(String id);
+
     ReservationDTO createReservation(ReservationReq req);
 
     ReservationDTO applyVoucher(String reservationId, String voucherId);
@@ -26,8 +28,6 @@ public interface ReservationService {
     void cancelReservation(String id);
 
     void releaseReservationResources(Reservation reservation, LocalDateTime now, ReservationStatus status, String updatedBy);
-
-    void validateReservationForPayment(Reservation reservation);
 
     ReservationDTO calculateDiscount(Reservation reservation, Voucher voucher);
 

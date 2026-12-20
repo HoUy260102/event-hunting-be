@@ -13,7 +13,6 @@ public class ReservationSpecification {
                 root.fetch("show", JoinType.LEFT)
                         .fetch("event", JoinType.LEFT);
                 root.fetch("user", JoinType.LEFT);
-                root.fetch("payment", JoinType.LEFT);
                 query.distinct(true);
             }
             return null;

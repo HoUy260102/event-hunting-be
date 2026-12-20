@@ -29,20 +29,16 @@ public interface ReservationRepository
 
     @Query("""
                 select r from Reservation r
-                left join fetch r.items
                 left join fetch r.event
                 left join fetch r.show
-                left join fetch r.payment
                 where r.id = :reservationId and r.deletedAt is null and r.status = 'PAID'
             """)
     Reservation findReservationSummaryByIdForPaid(@Param("reservationId") String reservationId);
 
     @Query("""
                 select r from Reservation r
-                left join fetch r.items
                 left join fetch r.event
                 left join fetch r.show
-                left join fetch r.payment
                 where r.id = :reservationId and r.deletedAt is null
             """)
     Reservation findReservationSummaryByIdForAll(@Param("reservationId") String reservationId);

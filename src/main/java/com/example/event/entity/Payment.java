@@ -35,8 +35,17 @@ public class Payment {
     private String transactionNo;
     private String responseCode;
 
-    @OneToOne(fetch = FetchType.LAZY)
-    @JoinColumn(name = "reservation_id", unique = true, nullable = false)
+    @Column(length = 100, unique = true)
+    private String txnRef;
+
+    @Column(length = 14)
+    private String vnpCreateDate;
+
+    @Column(name = "payment_url", columnDefinition = "TEXT")
+    private String paymentUrl;
+
+    @ManyToOne(fetch = FetchType.LAZY)
+    @JoinColumn(name = "reservation_id", nullable = false)
     private Reservation reservation;
 
     @ManyToOne(fetch = FetchType.LAZY)

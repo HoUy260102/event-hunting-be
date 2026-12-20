@@ -89,6 +89,17 @@ public class ReservationController {
         return new ResponseEntity<>(apiResponse, HttpStatus.OK);
     }
 
+    @GetMapping("/{id}/status")
+    public ResponseEntity<?> getReservationStatus(@PathVariable String id) {
+        ReservationDTO reservationDTO = reservationService.getReservationStatus(id);
+        ApiResponse response = ApiResponse.builder()
+                .status(HttpStatus.OK.value())
+                .data(reservationDTO)
+                .message("Thành công.")
+                .build();
+        return ResponseEntity.status(HttpStatus.OK).body(response);
+    }
+
     @GetMapping("/{id}")
     public ResponseEntity<?> findReservationById(@PathVariable String id) {
         ReservationSummaryDTO reservationDTO = reservationService.findReservationById(id);
