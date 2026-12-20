@@ -83,6 +83,7 @@ public class SecurityConfig {
                             .requestMatchers(HttpMethod.GET, "/comments/event/*", "/comments/*/replies").permitAll()
                             .requestMatchers(
                                     "/payments/vnpay-callback",
+                                    "/payments/zalopay-callback",
                                     "/categories",
                                     "/provinces",
                                     "/events/public/search",

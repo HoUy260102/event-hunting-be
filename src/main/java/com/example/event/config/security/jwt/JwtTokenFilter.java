@@ -152,6 +152,7 @@ public class JwtTokenFilter extends OncePerRequestFilter {
                 Pair.of("/events/recommendations", "GET"),
                 Pair.of("/events/*/info", "GET"),
                 Pair.of("/payments/vnpay-callback", "GET"),
+                Pair.of("/payments/zalopay-callback", "GET"),
                 Pair.of("/comments/event/*", "GET"),
                 Pair.of("/comments/*/replies", "GET")
         ));

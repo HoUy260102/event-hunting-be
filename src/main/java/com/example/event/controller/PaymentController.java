@@ -1,11 +1,14 @@
 package com.example.event.controller;
 
+import com.example.event.constant.PaymentMethod;
 import com.example.event.dto.ReservationDTO;
 import com.example.event.dto.response.ApiResponse;
+import com.example.event.service.PaymentFactory;
 import com.example.event.service.PaymentService;
 import com.example.event.service.TicketService;
 import jakarta.servlet.http.HttpServletRequest;
 import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
@@ -15,13 +18,18 @@ import java.util.Map;
 
 @RestController
 @RequiredArgsConstructor
+@Slf4j
 @RequestMapping("/payments")
 public class PaymentController {
-    private final PaymentService paymentService;
+    private final PaymentFactory paymentFactory;
     private final TicketService ticketService;
 
     @PostMapping("/create_payment_url")
-    public ResponseEntity<?> createPayment(@RequestBody ReservationDTO request, HttpServletRequest httpRequest) {
+    public ResponseEntity<?> createPayment(
+            @RequestBody ReservationDTO request,
+            @RequestParam(defaultValue = "VNPAY") PaymentMethod method,
+            HttpServletRequest httpRequest) {
+        PaymentService paymentService = paymentFactory.getPaymentService(method);
         String paymentUrl = paymentService.createPaymentUrl(request, httpRequest);
         ApiResponse response = ApiResponse.builder()
                 .message("Thành công")
@@ -34,13 +42,33 @@ public class PaymentController {
     @GetMapping(value = "/vnpay-callback", produces = MediaType.TEXT_HTML_VALUE)
     public ResponseEntity<String> handleVNPayCallback(HttpServletRequest request) {
         try {
+            PaymentService paymentService = paymentFactory.getPaymentService(PaymentMethod.VNPAY);
             Map<String, String> result = paymentService.processReturn(request);
             paymentService.processPayment(result);
         } catch (Exception e) {
-            // Đã được xử lý hoặc có lỗi, vẫn trả về giao diện đóng tab để không làm gián đoạn người dùng
+            log.warn("[PAYMENT] Lỗi khi xử lý callback VNPay (txnRef={}): {}",
+                    request.getParameter("vnp_TxnRef"), e.getMessage());
         }
 
-        String html = """
+        return ResponseEntity.ok(buildCallbackCloseHtml());
+    }
+
+    @GetMapping(value = "/zalopay-callback", produces = MediaType.TEXT_HTML_VALUE)
+    public ResponseEntity<String> handleZaloPayCallback(HttpServletRequest request) {
+        try {
+            PaymentService paymentService = paymentFactory.getPaymentService(PaymentMethod.ZALOPAY);
+            Map<String, String> result = paymentService.processReturn(request);
+            paymentService.processPayment(result);
+        } catch (Exception e) {
+            log.warn("[PAYMENT] Lỗi khi xử lý callback ZaloPay (apptransid={}): {}",
+                    request.getParameter("apptransid"), e.getMessage());
+        }
+
+        return ResponseEntity.ok(buildCallbackCloseHtml());
+    }
+
+    private String buildCallbackCloseHtml() {
+        return """
             <!DOCTYPE html>
             <html lang="vi">
             <head>
@@ -125,7 +153,5 @@ public class PaymentController {
             </body>
             </html>
             """;
-
-        return ResponseEntity.ok(html);
     }
 }

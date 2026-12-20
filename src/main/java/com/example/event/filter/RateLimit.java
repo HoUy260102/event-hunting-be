@@ -63,6 +63,7 @@ public class RateLimit extends OncePerRequestFilter {
     // Whitelist paths (Bỏ qua hoàn toàn, không bao giờ rate limit)
     private static final List<String> EXCLUDED_PATHS = List.of(
             "/payments/vnpay-callback",
+            "/payments/zalopay-callback",
             "/ws/**",
             "/topic/**",
             "/app/**"
