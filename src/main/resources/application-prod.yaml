@@ -59,9 +59,19 @@ vnpay:
   url: ${VNPAY_URL}
   return-url: ${VNPAY_RETURN_URL}
 
+zalopay:
+  app-id: ${ZALOPAY_APP_ID:}
+  key1: ${ZALOPAY_KEY1:}
+  key2: ${ZALOPAY_KEY2:}
+  endpoint: ${ZALOPAY_ENDPOINT:https://sb-openapi.zalopay.vn/v2/create}
+  redirect-url: ${ZALOPAY_REDIRECT_URL:http://localhost:8080/api/v1/payments/zalopay-callback}
+  preferred-payment-method: ${ZALOPAY_PREFERRED_PAYMENT_METHOD:}
+
 app:
   api-base-url: ${APP_API_BASE_URL}
   frontend-url: ${FRONTEND_URL:http://localhost:5173}
   rate-limit:
     enabled: ${RATE_LIMIT_ENABLED:true}
+  test-users:
+    enabled: ${APP_TEST_USERS_ENABLED:false}
 
