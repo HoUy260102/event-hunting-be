@@ -17,11 +17,9 @@ public class ShowStockWarmupRunner implements ApplicationRunner {
     @Override
     public void run(ApplicationArguments args) {
         try {
-            // log.info("[SHOW-WARMUP] Bắt đầu đồng bộ tồn kho các suất diễn đang hoạt động
-            // từ DB lên Redis...");
-            // int syncedCount = showService.syncAllActiveShowsStockToRedis();
-            // log.info("[SHOW-WARMUP] Hoàn tất đồng bộ tồn kho cho {} suất diễn lên
-            // Redis.", syncedCount);
+            log.info("[SHOW-WARMUP] Bắt đầu đồng bộ tồn kho các suất diễn đang hoạt động từ DB lên Redis...");
+            int syncedCount = showService.syncAllActiveShowsStockToRedis();
+            log.info("[SHOW-WARMUP] Hoàn tất đồng bộ tồn kho cho {} suất diễn lên Redis.", syncedCount);
         } catch (Exception e) {
             log.error("[SHOW-WARMUP] Lỗi khi đồng bộ tồn kho suất diễn lúc khởi động: {}", e.getMessage(), e);
         }
