@@ -4,6 +4,7 @@ import com.example.event.config.security.SecurityUtils;
 import com.example.event.constant.ErrorCode;
 import com.example.event.constant.EventStatus;
 import com.example.event.constant.ReservationStatus;
+import com.example.event.constant.SeatStatus;
 import com.example.event.constant.ShowStatus;
 import com.example.event.constant.TicketTierStatus;
 import com.example.event.constant.TicketTypeStatus;
@@ -21,6 +22,7 @@ import com.example.event.entity.TicketType;
 import com.example.event.entity.User;
 import com.example.event.exception.AppException;
 import com.example.event.mapper.ReservationMapper;
+import com.example.event.producer.ReservationInventoryProducer;
 import com.example.event.repository.PaymentRepository;
 import com.example.event.repository.ReservationItemRepository;
 import com.example.event.repository.ReservationRepository;
@@ -29,8 +31,11 @@ import com.example.event.repository.ShowRepository;
 import com.example.event.repository.TicketTierRepository;
 import com.example.event.repository.TicketTypeRepository;
 import com.example.event.repository.UserRepository;
+import com.example.event.repository.VoucherRepository;
 import com.example.event.service.Impl.ReservationServiceImpl;
+import com.example.event.service.DistributedLockService;
 import com.example.event.service.LockService;
+import com.example.event.service.ShowService;
 import com.example.event.service.TicketQueueService;
 import com.example.event.service.VoucherService;
 import com.example.event.util.ReservationCodeGenerator;
@@ -45,10 +50,11 @@ import org.mockito.junit.jupiter.MockitoExtension;
 import org.mockito.junit.jupiter.MockitoSettings;
 import org.mockito.quality.Strictness;
 import org.springframework.messaging.simp.SimpMessagingTemplate;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.LocalDateTime;
 import java.util.Collections;
-import java.util.Optional;
+import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
@@ -88,9 +94,19 @@ class ReservationServiceImplTest {
     @Mock
     private TicketQueueService ticketQueueService;
     @Mock
+    private VoucherRepository voucherRepository;
+    @Mock
     private VoucherService voucherService;
     @Mock
     private ReservationCodeGenerator reservationCodeGenerator;
+    @Mock
+    private DistributedLockService distributedLockService;
+    @Mock
+    private TransactionTemplate transactionTemplate;
+    @Mock
+    private ShowService showService;
+    @Mock
+    private ReservationInventoryProducer reservationInventoryProducer;
     @Mock
     private SecurityUtils securityUtils;
 
@@ -154,21 +170,20 @@ class ReservationServiceImplTest {
         when(userRepository.findUserById(user.getId())).thenReturn(user);
         when(ticketQueueService.validateQueueAccess(anyString())).thenReturn(true);
         when(ticketQueueService.getRemainingTimeSeconds(anyString(), anyString())).thenReturn(600L);
-        when(ticketTypeRepository.findById(ticketType.getId())).thenReturn(Optional.of(ticketType));
-        when(ticketTierRepository.findById(ticketTier.getId())).thenReturn(Optional.of(ticketTier));
+        when(ticketTypeRepository.findAllById(any())).thenReturn(List.of(ticketType));
+        when(ticketTierRepository.findAllById(any())).thenReturn(List.of(ticketTier));
         when(reservationCodeGenerator.generateCode()).thenReturn("R-12345");
         when(reservationRepository.saveAndFlush(any(Reservation.class))).thenAnswer(invocation -> invocation.getArgument(0));
         when(reservationMapper.toDto(any(Reservation.class))).thenReturn(new ReservationDTO());
-        when(ticketTypeRepository.incrementReservedQuantity(anyString(), anyInt(), any(), anyString())).thenReturn(1);
-        when(ticketTierRepository.incrementReservedQuantity(anyString(), anyInt(), any(), anyString())).thenReturn(1);
 
         ReservationDTO result = reservationService.createReservation(validRequest);
 
         // Then
         assertNotNull(result);
+        verify(lockService, times(1)).reserveUnassignedTickets(eq(show.getId()), anyList());
         verify(reservationRepository, times(1)).saveAndFlush(any(Reservation.class));
-        verify(ticketTypeRepository, times(1)).incrementReservedQuantity(eq(ticketType.getId()), eq(2), any(), anyString());
-        verify(ticketTierRepository, times(1)).incrementReservedQuantity(eq(ticketTier.getId()), eq(2), any(), anyString());
+        verify(reservationItemRepository, times(1)).saveAll(anyList());
+        verify(reservationInventoryProducer, times(1)).sendConfirmInventory(any(), eq(show.getId()));
 
         ArgumentCaptor<Reservation> reservationCaptor = ArgumentCaptor.forClass(Reservation.class);
         verify(reservationRepository).saveAndFlush(reservationCaptor.capture());
@@ -176,7 +191,7 @@ class ReservationServiceImplTest {
 
         assertEquals(show.getId(), savedReservation.getShow().getId());
         assertEquals(user.getId(), savedReservation.getUser().getId());
-        assertEquals(ReservationStatus.PENDING, savedReservation.getStatus());
+        assertEquals(ReservationStatus.WAITING_INVENTORY, savedReservation.getStatus());
         assertEquals(400000L, savedReservation.getTotalAmount());
         assertEquals(400000L, savedReservation.getFinalAmount());
     }
@@ -239,7 +254,7 @@ class ReservationServiceImplTest {
         when(userRepository.findUserById(user.getId())).thenReturn(user);
         when(ticketQueueService.validateQueueAccess(anyString())).thenReturn(true);
         when(ticketQueueService.getRemainingTimeSeconds(anyString(), anyString())).thenReturn(600L);
-        when(ticketTypeRepository.findById(ticketType.getId())).thenReturn(Optional.empty());
+        when(ticketTypeRepository.findAllById(any())).thenReturn(Collections.emptyList());
 
         // When
         AppException ex = assertThrows(AppException.class, () -> reservationService.createReservation(validRequest));
@@ -258,8 +273,8 @@ class ReservationServiceImplTest {
         when(userRepository.findUserById(user.getId())).thenReturn(user);
         when(ticketQueueService.validateQueueAccess(anyString())).thenReturn(true);
         when(ticketQueueService.getRemainingTimeSeconds(anyString(), anyString())).thenReturn(600L);
-        when(ticketTypeRepository.findById(ticketType.getId())).thenReturn(Optional.of(ticketType));
-        when(ticketTierRepository.findById(ticketTier.getId())).thenReturn(Optional.empty());
+        when(ticketTypeRepository.findAllById(any())).thenReturn(List.of(ticketType));
+        when(ticketTierRepository.findAllById(any())).thenReturn(Collections.emptyList());
 
         // When
         AppException ex = assertThrows(AppException.class, () -> reservationService.createReservation(validRequest));
@@ -278,19 +293,17 @@ class ReservationServiceImplTest {
         when(userRepository.findUserById(user.getId())).thenReturn(user);
         when(ticketQueueService.validateQueueAccess(anyString())).thenReturn(true);
         when(ticketQueueService.getRemainingTimeSeconds(anyString(), anyString())).thenReturn(600L);
-        when(ticketTypeRepository.findById(ticketType.getId())).thenReturn(Optional.of(ticketType));
-        when(ticketTierRepository.findById(ticketTier.getId())).thenReturn(Optional.of(ticketTier));
-        when(reservationCodeGenerator.generateCode()).thenReturn("R-12345");
-        when(reservationRepository.saveAndFlush(any(Reservation.class))).thenAnswer(invocation -> invocation.getArgument(0));
-        when(ticketTypeRepository.incrementReservedQuantity(anyString(), anyInt(), any(), anyString())).thenReturn(0);
-        when(ticketTierRepository.incrementReservedQuantity(anyString(), anyInt(), any(), anyString())).thenReturn(1);
+        when(ticketTypeRepository.findAllById(any())).thenReturn(List.of(ticketType));
+        when(ticketTierRepository.findAllById(any())).thenReturn(List.of(ticketTier));
+        doThrow(new AppException(ErrorCode.TICKET_TYPE_SOLD_OUT))
+                .when(lockService).reserveUnassignedTickets(eq(show.getId()), anyList());
 
         // When
         AppException ex = assertThrows(AppException.class, () -> reservationService.createReservation(validRequest));
 
         // Then
         assertEquals(ErrorCode.TICKET_TYPE_SOLD_OUT, ex.getErrorCode());
-        verify(reservationRepository, times(1)).saveAndFlush(any());
+        verify(reservationRepository, never()).saveAndFlush(any());
     }
 
     @Test
@@ -302,19 +315,17 @@ class ReservationServiceImplTest {
         when(userRepository.findUserById(user.getId())).thenReturn(user);
         when(ticketQueueService.validateQueueAccess(anyString())).thenReturn(true);
         when(ticketQueueService.getRemainingTimeSeconds(anyString(), anyString())).thenReturn(600L);
-        when(ticketTypeRepository.findById(ticketType.getId())).thenReturn(Optional.of(ticketType));
-        when(ticketTierRepository.findById(ticketTier.getId())).thenReturn(Optional.of(ticketTier));
-        when(reservationCodeGenerator.generateCode()).thenReturn("R-12345");
-        when(reservationRepository.saveAndFlush(any(Reservation.class))).thenAnswer(invocation -> invocation.getArgument(0));
-        when(ticketTypeRepository.incrementReservedQuantity(anyString(), anyInt(), any(), anyString())).thenReturn(1);
-        when(ticketTierRepository.incrementReservedQuantity(anyString(), anyInt(), any(), anyString())).thenReturn(0);
+        when(ticketTypeRepository.findAllById(any())).thenReturn(List.of(ticketType));
+        when(ticketTierRepository.findAllById(any())).thenReturn(List.of(ticketTier));
+        doThrow(new AppException(ErrorCode.TICKET_TIER_SOLD_OUT))
+                .when(lockService).reserveUnassignedTickets(eq(show.getId()), anyList());
 
         // When
         AppException ex = assertThrows(AppException.class, () -> reservationService.createReservation(validRequest));
 
         // Then
         assertEquals(ErrorCode.TICKET_TIER_SOLD_OUT, ex.getErrorCode());
-        verify(reservationRepository, times(1)).saveAndFlush(any());
+        verify(reservationRepository, never()).saveAndFlush(any());
     }
 
     @Test
@@ -327,8 +338,8 @@ class ReservationServiceImplTest {
         when(userRepository.findUserById(user.getId())).thenReturn(user);
         when(ticketQueueService.validateQueueAccess(anyString())).thenReturn(true);
         when(ticketQueueService.getRemainingTimeSeconds(anyString(), anyString())).thenReturn(600L);
-        when(ticketTypeRepository.findById(ticketType.getId())).thenReturn(Optional.of(ticketType));
-        when(ticketTierRepository.findById(ticketTier.getId())).thenReturn(Optional.of(ticketTier));
+        when(ticketTypeRepository.findAllById(any())).thenReturn(List.of(ticketType));
+        when(ticketTierRepository.findAllById(any())).thenReturn(List.of(ticketTier));
 
         // When
         AppException ex = assertThrows(AppException.class, () -> reservationService.createReservation(validRequest));
@@ -348,8 +359,8 @@ class ReservationServiceImplTest {
         when(userRepository.findUserById(user.getId())).thenReturn(user);
         when(ticketQueueService.validateQueueAccess(anyString())).thenReturn(true);
         when(ticketQueueService.getRemainingTimeSeconds(anyString(), anyString())).thenReturn(600L);
-        when(ticketTypeRepository.findById(ticketType.getId())).thenReturn(Optional.of(ticketType));
-        when(ticketTierRepository.findById(ticketTier.getId())).thenReturn(Optional.of(ticketTier));
+        when(ticketTypeRepository.findAllById(any())).thenReturn(List.of(ticketType));
+        when(ticketTierRepository.findAllById(any())).thenReturn(List.of(ticketTier));
 
         // When
         AppException ex = assertThrows(AppException.class, () -> reservationService.createReservation(validRequest));
@@ -370,8 +381,8 @@ class ReservationServiceImplTest {
         when(userRepository.findUserById(user.getId())).thenReturn(user);
         when(ticketQueueService.validateQueueAccess(anyString())).thenReturn(true);
         when(ticketQueueService.getRemainingTimeSeconds(anyString(), anyString())).thenReturn(600L);
-        when(ticketTypeRepository.findById(ticketType.getId())).thenReturn(Optional.of(ticketType));
-        when(ticketTierRepository.findById(ticketTier.getId())).thenReturn(Optional.of(ticketTier));
+        when(ticketTypeRepository.findAllById(any())).thenReturn(List.of(ticketType));
+        when(ticketTierRepository.findAllById(any())).thenReturn(List.of(ticketTier));
 
         // When
         AppException ex = assertThrows(AppException.class, () -> reservationService.createReservation(validRequest));
@@ -392,8 +403,8 @@ class ReservationServiceImplTest {
         when(userRepository.findUserById(user.getId())).thenReturn(user);
         when(ticketQueueService.validateQueueAccess(anyString())).thenReturn(true);
         when(ticketQueueService.getRemainingTimeSeconds(anyString(), anyString())).thenReturn(600L);
-        when(ticketTypeRepository.findById(ticketType.getId())).thenReturn(Optional.of(ticketType));
-        when(ticketTierRepository.findById(ticketTier.getId())).thenReturn(Optional.of(ticketTier));
+        when(ticketTypeRepository.findAllById(any())).thenReturn(List.of(ticketType));
+        when(ticketTierRepository.findAllById(any())).thenReturn(List.of(ticketTier));
 
         // When
         AppException ex = assertThrows(AppException.class, () -> reservationService.createReservation(validRequest));
@@ -414,8 +425,8 @@ class ReservationServiceImplTest {
         when(userRepository.findUserById(user.getId())).thenReturn(user);
         when(ticketQueueService.validateQueueAccess(anyString())).thenReturn(true);
         when(ticketQueueService.getRemainingTimeSeconds(anyString(), anyString())).thenReturn(600L);
-        when(ticketTypeRepository.findById(ticketType.getId())).thenReturn(Optional.of(ticketType));
-        when(ticketTierRepository.findById(ticketTier.getId())).thenReturn(Optional.of(ticketTier));
+        when(ticketTypeRepository.findAllById(any())).thenReturn(List.of(ticketType));
+        when(ticketTierRepository.findAllById(any())).thenReturn(List.of(ticketTier));
 
         // When
         AppException ex = assertThrows(AppException.class, () -> reservationService.createReservation(validRequest));
@@ -436,8 +447,6 @@ class ReservationServiceImplTest {
         when(userRepository.findUserById(user.getId())).thenReturn(user);
         when(ticketQueueService.validateQueueAccess(anyString())).thenReturn(true);
         when(ticketQueueService.getRemainingTimeSeconds(anyString(), anyString())).thenReturn(600L);
-        when(ticketTypeRepository.findById(ticketType.getId())).thenReturn(Optional.of(ticketType));
-        when(ticketTierRepository.findById(ticketTier.getId())).thenReturn(Optional.of(ticketTier));
 
         // When
         AppException ex = assertThrows(AppException.class, () -> reservationService.createReservation(validRequest));
@@ -495,8 +504,6 @@ class ReservationServiceImplTest {
         when(userRepository.findUserById(user.getId())).thenReturn(user);
         when(ticketQueueService.validateQueueAccess(anyString())).thenReturn(true);
         when(ticketQueueService.getRemainingTimeSeconds(anyString(), anyString())).thenReturn(600L);
-        when(ticketTypeRepository.findById(ticketType.getId())).thenReturn(Optional.of(ticketType));
-        when(ticketTierRepository.findById(ticketTier.getId())).thenReturn(Optional.of(ticketTier));
 
         // When
         AppException ex = assertThrows(AppException.class, () -> reservationService.createReservation(validRequest));
@@ -528,21 +535,17 @@ class ReservationServiceImplTest {
         when(userRepository.findUserById(user.getId())).thenReturn(user);
         when(ticketQueueService.validateQueueAccess(anyString())).thenReturn(true);
         when(ticketQueueService.getRemainingTimeSeconds(anyString(), anyString())).thenReturn(600L);
-        when(ticketTypeRepository.findById(ticketType.getId())).thenReturn(Optional.of(ticketType));
-        when(ticketTierRepository.findById(ticketTier.getId())).thenReturn(Optional.of(ticketTier));
-        when(reservationCodeGenerator.generateCode()).thenReturn("R-12345");
-        when(reservationRepository.saveAndFlush(any(Reservation.class))).thenAnswer(invocation -> invocation.getArgument(0));
-        when(ticketTypeRepository.incrementReservedQuantity(anyString(), anyInt(), any(), anyString())).thenReturn(1);
-        when(ticketTierRepository.incrementReservedQuantity(anyString(), anyInt(), any(), anyString())).thenReturn(1);
-        when(seatRepository.findSeatById("seat-1")).thenReturn(null);
+        when(ticketTypeRepository.findAllById(any())).thenReturn(List.of(ticketType));
+        when(ticketTierRepository.findAllById(any())).thenReturn(List.of(ticketTier));
+        when(seatRepository.findSeatsByIdIn(any())).thenReturn(Collections.emptyList());
 
         // When
         AppException ex = assertThrows(AppException.class, () -> reservationService.createReservation(assignedRequest));
 
         // Then
         assertEquals(ErrorCode.SEAT_NOT_FOUND, ex.getErrorCode());
-        verify(lockService, times(1)).unlockSeats(eq(show.getId()), any(), anyString());
-        verify(reservationRepository, times(1)).saveAndFlush(any());
+        verify(lockService, never()).lockSeats(anyString(), any(), anyString(), anyString());
+        verify(reservationRepository, never()).saveAndFlush(any());
     }
 
     @Test
@@ -567,28 +570,24 @@ class ReservationServiceImplTest {
         seat.setSeatCode("A1");
         seat.setRowName("A");
         seat.setSeatNumber("1");
+        seat.setStatus(SeatStatus.HOLD);
 
         when(securityUtils.getCurrentUserId()).thenReturn(user.getId());
         when(showRepository.findShowById(show.getId())).thenReturn(show);
         when(userRepository.findUserById(user.getId())).thenReturn(user);
         when(ticketQueueService.validateQueueAccess(anyString())).thenReturn(true);
         when(ticketQueueService.getRemainingTimeSeconds(anyString(), anyString())).thenReturn(600L);
-        when(ticketTypeRepository.findById(ticketType.getId())).thenReturn(Optional.of(ticketType));
-        when(ticketTierRepository.findById(ticketTier.getId())).thenReturn(Optional.of(ticketTier));
-        when(reservationCodeGenerator.generateCode()).thenReturn("R-12345");
-        when(reservationRepository.saveAndFlush(any(Reservation.class))).thenAnswer(invocation -> invocation.getArgument(0));
-        when(ticketTypeRepository.incrementReservedQuantity(anyString(), anyInt(), any(), anyString())).thenReturn(1);
-        when(ticketTierRepository.incrementReservedQuantity(anyString(), anyInt(), any(), anyString())).thenReturn(1);
-        when(seatRepository.findSeatById("seat-1")).thenReturn(seat);
-        when(seatRepository.holdSeat(eq("seat-1"), eq(user.getId()), any(), any())).thenReturn(0);
+        when(ticketTypeRepository.findAllById(any())).thenReturn(List.of(ticketType));
+        when(ticketTierRepository.findAllById(any())).thenReturn(List.of(ticketTier));
+        when(seatRepository.findSeatsByIdIn(any())).thenReturn(List.of(seat));
 
         // When
         AppException ex = assertThrows(AppException.class, () -> reservationService.createReservation(assignedRequest));
 
         // Then
         assertEquals(ErrorCode.SEAT_ALREADY_RESERVED, ex.getErrorCode());
-        verify(lockService, times(1)).unlockSeats(eq(show.getId()), any(), anyString());
-        verify(reservationRepository, times(1)).saveAndFlush(any());
+        verify(lockService, never()).lockSeats(anyString(), any(), anyString(), anyString());
+        verify(reservationRepository, never()).saveAndFlush(any());
     }
 
     @Test
@@ -613,21 +612,19 @@ class ReservationServiceImplTest {
         seat.setSeatCode("A1");
         seat.setRowName("A");
         seat.setSeatNumber("1");
+        seat.setStatus(SeatStatus.AVAILABLE);
 
         when(securityUtils.getCurrentUserId()).thenReturn(user.getId());
         when(showRepository.findShowById(show.getId())).thenReturn(show);
         when(userRepository.findUserById(user.getId())).thenReturn(user);
         when(ticketQueueService.validateQueueAccess(anyString())).thenReturn(true);
         when(ticketQueueService.getRemainingTimeSeconds(anyString(), anyString())).thenReturn(600L);
-        when(ticketTypeRepository.findById(ticketType.getId())).thenReturn(Optional.of(ticketType));
-        when(ticketTierRepository.findById(ticketTier.getId())).thenReturn(Optional.of(ticketTier));
+        when(ticketTypeRepository.findAllById(any())).thenReturn(List.of(ticketType));
+        when(ticketTierRepository.findAllById(any())).thenReturn(List.of(ticketTier));
+        when(seatRepository.findSeatsByIdIn(any())).thenReturn(List.of(seat));
         when(reservationCodeGenerator.generateCode()).thenReturn("R-12345");
         when(reservationRepository.saveAndFlush(any(Reservation.class))).thenAnswer(invocation -> invocation.getArgument(0));
         when(reservationMapper.toDto(any(Reservation.class))).thenReturn(new ReservationDTO());
-        when(ticketTypeRepository.incrementReservedQuantity(anyString(), anyInt(), any(), anyString())).thenReturn(1);
-        when(ticketTierRepository.incrementReservedQuantity(anyString(), anyInt(), any(), anyString())).thenReturn(1);
-        when(seatRepository.findSeatById("seat-1")).thenReturn(seat);
-        when(seatRepository.holdSeat(eq("seat-1"), eq(user.getId()), any(), any())).thenReturn(1);
 
         // When
         ReservationDTO result = reservationService.createReservation(assignedRequest);
@@ -638,9 +635,10 @@ class ReservationServiceImplTest {
         verify(reservationRepository).saveAndFlush(reservationCaptor.capture());
         String lockToken = reservationCaptor.getValue().getLockToken();
         assertNotNull(lockToken);
+        assertEquals(ReservationStatus.WAITING_INVENTORY, reservationCaptor.getValue().getStatus());
         verify(lockService, times(1)).lockSeats(eq(show.getId()), any(), eq(user.getId()), eq(lockToken));
         verify(reservationItemRepository, times(1)).saveAll(any());
-        verify(messagingTemplate, times(1)).convertAndSend(eq("/topic/show/" + show.getId() + "/seats"), any(Object.class));
+        verify(reservationInventoryProducer, times(1)).sendConfirmInventory(any(), eq(show.getId()));
     }
 
     @Test
