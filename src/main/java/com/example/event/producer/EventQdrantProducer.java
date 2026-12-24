@@ -1,12 +1,13 @@
 package com.example.event.producer;
 
-import com.example.event.config.RedisStreamConfig;
+import com.example.event.config.KafkaTopicConfig;
+import com.example.event.dto.EventSyncDTO;
+import com.example.event.entity.Event;
+import com.example.event.mapper.EventMapper;
 import com.example.event.service.OutboxService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
-
-import java.util.Map;
 
 @Slf4j
 @Component
@@ -14,23 +15,22 @@ import java.util.Map;
 public class EventQdrantProducer {
 
     private final OutboxService outboxService;
+    private final EventMapper eventMapper;
 
-    public void syncEvent(String eventId, String action) {
-        if (eventId == null || eventId.isBlank()) {
+    public void syncEvent(Event event, String action) {
+        if (event == null || event.getId() == null || event.getId().isBlank()) {
             return;
         }
 
+        String eventId = event.getId().trim();
         try {
-            Map<String, String> payload = Map.of(
-                    "eventId", eventId.trim(),
-                    "action", action != null ? action.trim() : "UPSERT"
-            );
+            EventSyncDTO eventSyncDTO = eventMapper.toSyncDTO(event, action);
 
-            outboxService.publish("EVENT", eventId.trim(), "SYNC_QDRANT",
-                    RedisStreamConfig.EVENT_QDRANT_STREAM_KEY, payload);
+            outboxService.publish("EVENT", eventId, "SYNC_QDRANT",
+                    KafkaTopicConfig.EVENT_SEARCH_SYNC_TOPIC, eventSyncDTO);
 
-            log.info("[QDRANT-PRODUCER] Đã queue sự kiện Outbox SYNC_QDRANT (eventId={}, action={})",
-                    eventId, action);
+            log.info("[QDRANT-PRODUCER] Đã queue sự kiện Outbox SYNC_QDRANT (eventId={}, action={}, version={})",
+                    eventId, action, event.getVersion());
 
         } catch (Exception e) {
             log.error("[QDRANT-PRODUCER] Lỗi lưu sự kiện Outbox SYNC_QDRANT (eventId={}): {}",
@@ -39,4 +39,3 @@ public class EventQdrantProducer {
         }
     }
 }
-

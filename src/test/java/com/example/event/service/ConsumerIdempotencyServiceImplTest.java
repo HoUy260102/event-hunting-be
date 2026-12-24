@@ -176,4 +176,30 @@ class ConsumerIdempotencyServiceImplTest {
                 eq(GROUP), eq(KEY), eq(insertTokenCaptor.getValue()));
         verify(consumerIdempotencyRepository, never()).markCompleted(anyString(), anyString(), anyString(), anyLong());
     }
+
+    @Test
+    @DisplayName("tryMarkCompletedInTransaction should return true when insertIgnoreCompleted inserts 1 row")
+    void tryMarkCompletedInTransaction_Inserted_ReturnsTrue() {
+        when(consumerIdempotencyRepository.insertIgnoreCompleted(
+                anyString(), eq(GROUP), eq(KEY), eq(604800L)))
+                .thenReturn(1);
+
+        boolean marked = consumerIdempotencyService.tryMarkCompletedInTransaction(GROUP, KEY, TTL);
+
+        assertTrue(marked);
+        verify(consumerIdempotencyRepository).insertIgnoreCompleted(
+                anyString(), eq(GROUP), eq(KEY), eq(604800L));
+    }
+
+    @Test
+    @DisplayName("tryMarkCompletedInTransaction should return false when insertIgnoreCompleted ignores duplicate")
+    void tryMarkCompletedInTransaction_Duplicate_ReturnsFalse() {
+        when(consumerIdempotencyRepository.insertIgnoreCompleted(
+                anyString(), eq(GROUP), eq(KEY), eq(604800L)))
+                .thenReturn(0);
+
+        boolean marked = consumerIdempotencyService.tryMarkCompletedInTransaction(GROUP, KEY, TTL);
+
+        assertFalse(marked);
+    }
 }

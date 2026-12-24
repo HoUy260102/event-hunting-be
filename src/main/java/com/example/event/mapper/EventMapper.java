@@ -4,6 +4,7 @@ import com.example.event.constant.ShowStatus;
 import com.example.event.dto.EventDTO;
 import com.example.event.dto.EventInfoDTO;
 import com.example.event.dto.EventSearchPublicDTO;
+import com.example.event.dto.EventSyncDTO;
 import com.example.event.dto.ShowInfoDTO;
 import com.example.event.entity.Event;
 import lombok.RequiredArgsConstructor;
@@ -69,5 +70,41 @@ public class EventMapper {
                 .collect(Collectors.toList());
         eventInfoDTO.setShows(showInfoDTOS);
         return eventInfoDTO;
+    }
+
+    public EventSyncDTO toSyncDTO(Event event, String action) {
+        String normalizedAction = action != null ? action.trim() : "UPSERT";
+        EventSyncDTO.EventSyncDTOBuilder builder = EventSyncDTO.builder()
+                .eventId(event.getId())
+                .action(normalizedAction)
+                .version(event.getVersion())
+                .status(event.getStatus())
+                .deleted(event.getDeletedAt() != null);
+
+        if (!"DELETE".equalsIgnoreCase(normalizedAction)) {
+            builder.name(event.getName())
+                    .descriptionText(event.getDescriptionText())
+                    .location(event.getLocation())
+                    .address(event.getAddress())
+                    .organizerName(event.getOrganizerName())
+                    .minPrice(event.getMinPrice())
+                    .startTime(event.getStartTime())
+                    .endTime(event.getEndTime());
+
+            if (event.getProvince() != null) {
+                builder.provinceId(event.getProvince().getId())
+                        .provinceName(event.getProvince().getName());
+            }
+            if (event.getCategory() != null) {
+                builder.categoryId(event.getCategory().getId())
+                        .categoryName(event.getCategory().getName());
+            }
+            if (event.getPoster() != null) {
+                builder.posterId(event.getPoster().getId())
+                        .posterUrl(event.getPoster().getUrl());
+            }
+        }
+
+        return builder.build();
     }
 }

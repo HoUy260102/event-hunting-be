@@ -1,9 +1,9 @@
 package com.example.event.service;
 
 import com.example.event.dto.EventSearchPublicDTO;
+import com.example.event.dto.EventSyncDTO;
 import com.example.event.dto.request.EventSearchPublicReq;
 import com.example.event.dto.response.KeysetPageResponse;
-import com.example.event.entity.Event;
 
 import java.util.List;
 import java.util.Map;
@@ -14,7 +14,7 @@ public interface QdrantClientService {
 
     long countPoints();
 
-    void upsertEvent(Event event);
+    void upsertEvent(EventSyncDTO eventSyncDTO);
 
     void deleteEvent(String eventId);
 
@@ -26,4 +26,3 @@ public interface QdrantClientService {
 
     List<String> findSimilarUserIds(String userId, int limit);
 }
-

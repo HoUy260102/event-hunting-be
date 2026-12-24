@@ -1,0 +1,78 @@
+name: event-hunting-infra
+
+networks:
+  event_hunting_infra_net:
+    name: event_hunting_infra_net
+    driver: bridge
+
+volumes:
+  event_hunting_kafka_1_data:
+    name: event_hunting_kafka_1_data
+  event_hunting_qdrant_data:
+    name: event_hunting_qdrant_data
+
+services:
+  kafka-1:
+    image: apache/kafka:3.9.0
+    container_name: event-hunting-kafka-1
+    hostname: kafka-1
+    restart: unless-stopped
+    networks:
+      - event_hunting_infra_net
+    ports:
+      - "9092:9092"
+    volumes:
+      - event_hunting_kafka_1_data:/var/lib/kafka/data
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: 'broker,controller'
+      KAFKA_CONTROLLER_QUORUM_VOTERS: '1@kafka-1:29093'
+      KAFKA_CONTROLLER_LISTENER_NAMES: 'CONTROLLER'
+
+      # 29092: nội bộ Docker network (Kafka UI gọi vào)
+      # 9092: từ máy host (Spring Boot chạy local gọi vào)
+      KAFKA_LISTENERS: 'PLAINTEXT://0.0.0.0:29092,PLAINTEXT_HOST://0.0.0.0:9092,CONTROLLER://0.0.0.0:29093'
+      KAFKA_ADVERTISED_LISTENERS: 'PLAINTEXT://kafka-1:29092,PLAINTEXT_HOST://localhost:9092,CONTROLLER://kafka-1:29093'
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: 'CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT'
+      KAFKA_INTER_BROKER_LISTENER_NAME: 'PLAINTEXT'
+
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_LOG_DIRS: '/var/lib/kafka/data'
+      CLUSTER_ID: 'i1ErDCISq06srrC-8LNpCA'
+    healthcheck:
+      test: ["CMD", "/opt/kafka/bin/kafka-broker-api-versions.sh", "--bootstrap-server", "localhost:9092"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+      start_period: 25s
+
+  kafka-ui:
+    image: kafbat/kafka-ui:latest
+    container_name: event-hunting-kafka-ui
+    restart: unless-stopped
+    networks:
+      - event_hunting_infra_net
+    ports:
+      - "8085:8080"
+    environment:
+      KAFKA_CLUSTERS_0_NAME: 'event-hunting-local'
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: 'kafka-1:29092'
+    depends_on:
+      kafka-1:
+        condition: service_healthy
+
+  qdrant:
+    image: qdrant/qdrant:latest
+    container_name: event-hunting-qdrant
+    hostname: qdrant
+    restart: unless-stopped
+    networks:
+      - event_hunting_infra_net
+    ports:
+      - "6333:6333"
+      - "6334:6334"
+    volumes:
+      - event_hunting_qdrant_data:/qdrant/storage

@@ -1,115 +1,124 @@
 package com.example.event.consumer;
 
-import com.example.event.config.RedisStreamConfig;
+import com.example.event.config.KafkaTopicConfig;
+import com.example.event.constant.ErrorCode;
 import com.example.event.constant.EventStatus;
-import com.example.event.constant.IdempotencyExecutionResult;
-import com.example.event.entity.Event;
+import com.example.event.dto.EventSyncDTO;
+import com.example.event.exception.NonRetryableMessageException;
 import com.example.event.repository.EventRepository;
-import com.example.event.service.ConsumerIdempotencyService;
+import com.example.event.service.DistributedLockService;
 import com.example.event.service.QdrantClientService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.data.redis.connection.stream.MapRecord;
-import org.springframework.data.redis.core.StringRedisTemplate;
-import org.springframework.data.redis.stream.StreamListener;
+import org.apache.kafka.clients.consumer.ConsumerRecord;
+import org.springframework.kafka.annotation.DltHandler;
+import org.springframework.kafka.annotation.KafkaListener;
+import org.springframework.kafka.annotation.RetryableTopic;
+import org.springframework.kafka.retrytopic.TopicSuffixingStrategy;
+import org.springframework.kafka.support.Acknowledgment;
+import org.springframework.kafka.support.KafkaHeaders;
+import org.springframework.messaging.handler.annotation.Header;
+import org.springframework.retry.annotation.Backoff;
 import org.springframework.stereotype.Component;
+import org.springframework.util.StringUtils;
 
 import java.time.Duration;
-import java.util.Map;
 
 @Slf4j
 @Component
 @RequiredArgsConstructor
-public class EventQdrantConsumer implements StreamListener<String, MapRecord<String, String, String>> {
+public class EventQdrantConsumer {
 
     private final QdrantClientService qdrantClientService;
     private final EventRepository eventRepository;
-    private final StringRedisTemplate stringRedisTemplate;
-    private final ConsumerIdempotencyService consumerIdempotencyService;
+    private final DistributedLockService distributedLockService;
+    private final KafkaConsumerSupport consumerSupport;
 
+    private static final String LOG_PREFIX = "[QDRANT-CONSUMER]";
     private static final String CONSUMER_GROUP = "EVENT_QDRANT_SYNC";
+    private static final String QDRANT_SYNC_LOCK_KEY_FORMAT = "QDRANT_SYNC_LOCK:%s";
+    private static final long QDRANT_LOCK_WAIT_SECONDS = 5L;
+    private static final long QDRANT_LOCK_LEASE_SECONDS = 30L;
     private static final Duration LOCK_TIMEOUT = Duration.ofMinutes(2);
     private static final Duration COMPLETED_TTL = Duration.ofDays(1);
 
-    @Override
-    public void onMessage(MapRecord<String, String, String> record) {
-        String recordId = record.getId().getValue();
-        Map<String, String> value = record.getValue();
-
-        // Bỏ qua bản ghi init
-        if (value.containsKey("_init")) {
-            ack(record);
-            return;
+    @RetryableTopic(attempts = "3", backoff = @Backoff(delay = 10_000, multiplier = 3.0), numPartitions = "1", concurrency = "1", replicationFactor = "1", topicSuffixingStrategy = TopicSuffixingStrategy.SUFFIX_WITH_INDEX_VALUE, retryTopicSuffix = "-retry", dltTopicSuffix = "-dlt", exclude = {
+            NonRetryableMessageException.class, IllegalArgumentException.class, NullPointerException.class })
+    @KafkaListener(topics = KafkaTopicConfig.EVENT_SEARCH_SYNC_TOPIC, groupId = KafkaTopicConfig.EVENT_SEARCH_SYNC_GROUP, concurrency = "3")
+    public void onMessage(ConsumerRecord<String, String> record, Acknowledgment ack) {
+        EventSyncDTO eventSyncDTO = consumerSupport.parsePayload(record, EventSyncDTO.class);
+        String eventId = eventSyncDTO.getEventId();
+        String outboxId = consumerSupport.extractOutboxId(record);
+        if (!StringUtils.hasText(eventId)) {
+            throw new NonRetryableMessageException(LOG_PREFIX + " Thiếu eventId");
+        }
+        if (!StringUtils.hasText(outboxId)) {
+            throw new NonRetryableMessageException(LOG_PREFIX + " Thiếu _outboxId");
         }
 
-        String eventId = value.get("eventId");
-        String action = value.getOrDefault("action", "UPSERT");
-        String outboxId = value.get("_outboxId");
+        String action = eventSyncDTO.getAction() != null ? eventSyncDTO.getAction() : "UPSERT";
+        log.info("{} Bắt đầu xử lý topic={}, partition={}, offset={}, eventId={}, action={}, msgVersion={}",
+                LOG_PREFIX, record.topic(), record.partition(), record.offset(),
+                eventId, action, eventSyncDTO.getVersion());
 
-        if (eventId == null || eventId.isBlank() || outboxId == null || outboxId.isBlank()) {
-            log.warn("[QDRANT-CONSUMER] Record {} thiếu eventId hoặc _outboxId. Tiến hành ACK bỏ qua.", recordId);
-            ack(record);
-            return;
-        }
-
-        log.info("[QDRANT-CONSUMER] Bắt đầu xử lý record={} cho eventId={}, action={}",
-                recordId, eventId, action);
-
-        try {
-            IdempotencyExecutionResult result = consumerIdempotencyService.executeIdempotently(
-                    CONSUMER_GROUP,
-                    outboxId,
-                    LOCK_TIMEOUT,
-                    COMPLETED_TTL,
-                    () -> {
-                        if ("DELETE".equalsIgnoreCase(action)) {
-                            qdrantClientService.deleteEvent(eventId);
-                        } else {
-                            Event event = eventRepository.findEventByIdForDetails(eventId);
-                            if (event == null || event.getDeletedAt() != null
-                                    || event.getStatus() != EventStatus.PUBLISHED) {
-                                log.info(
-                                        "[QDRANT-CONSUMER] Event {} không tồn tại hoặc không ở trạng thái PUBLISHED. Xóa khỏi Qdrant.",
-                                        eventId);
-                                qdrantClientService.deleteEvent(eventId);
-                            } else {
-                                qdrantClientService.upsertEvent(event);
-                            }
-                        }
-                    });
-
-            switch (result) {
-                case EXECUTED -> {
-                    ack(record);
-                    log.info("[QDRANT-CONSUMER] Xử lý và ACK thành công record={}, outboxId={} (eventId={})",
-                            recordId, outboxId, eventId);
-                }
-                case ALREADY_COMPLETED -> {
-                    log.info(
-                            "[QDRANT-CONSUMER] Message eventId={} (outboxId={}) đã xử lý trước đó. Bỏ qua và ACK record={}",
-                            eventId, outboxId, recordId);
-                    ack(record);
-                }
-                case IN_PROGRESS -> log.warn(
-                        "[QDRANT-CONSUMER] Message eventId={} (outboxId={}) đang được worker khác xử lý. Bỏ qua record={}",
-                        eventId, outboxId, recordId);
-            }
-
-        } catch (Exception e) {
-            log.error("[QDRANT-CONSUMER] Xử lý thất bại record={} (eventId={}): {}",
-                    recordId, eventId, e.getMessage(), e);
-            // Không ACK để RedisStreamRecoveryJob quét lại từ Pending list
-        }
+        consumerSupport.executeWithIdempotency(
+                CONSUMER_GROUP,
+                outboxId,
+                LOCK_TIMEOUT,
+                COMPLETED_TTL,
+                record,
+                ack,
+                () -> syncEventWithLock(eventId, action, eventSyncDTO));
     }
 
-    private void ack(MapRecord<String, String, String> record) {
-        try {
-            stringRedisTemplate.opsForStream().acknowledge(
-                    RedisStreamConfig.EVENT_QDRANT_STREAM_KEY,
-                    RedisStreamConfig.EVENT_QDRANT_GROUP_NAME,
-                    record.getId());
-        } catch (Exception e) {
-            log.error("[QDRANT-CONSUMER] Lỗi ACK record {}: {}", record.getId(), e.getMessage());
+    private void syncEventWithLock(String eventId, String action, EventSyncDTO eventSyncDTO) {
+        String lockKey = String.format(QDRANT_SYNC_LOCK_KEY_FORMAT, eventId);
+        distributedLockService.executeWithLock(
+                lockKey,
+                QDRANT_LOCK_WAIT_SECONDS,
+                QDRANT_LOCK_LEASE_SECONDS,
+                ErrorCode.QDRANT_SYNC_LOCK_FAILED,
+                () -> syncEvent(eventId, action, eventSyncDTO));
+    }
+
+    private void syncEvent(String eventId, String action, EventSyncDTO eventSyncDTO) {
+        Long msgVersion = eventSyncDTO.getVersion();
+        Long dbVersion = eventRepository.findVersionById(eventId);
+
+        if (dbVersion == null) {
+            log.info("{} Event {} không tồn tại trong DB. Xóa khỏi Qdrant.", LOG_PREFIX, eventId);
+            qdrantClientService.deleteEvent(eventId);
+            return;
+        }
+
+        if (msgVersion != null && msgVersion < dbVersion) {
+            log.info("{} Bỏ qua message cũ cho eventId={} (msgVersion={}, dbVersion={}).",
+                    LOG_PREFIX, eventId, msgVersion, dbVersion);
+            return;
+        }
+
+        if ("DELETE".equalsIgnoreCase(action)
+                || eventSyncDTO.isDeleted()
+                || eventSyncDTO.getStatus() != EventStatus.PUBLISHED) {
+            log.info("{} Xóa eventId={} khỏi Qdrant (action={}, status={}, msgVersion={}, dbVersion={}).",
+                    LOG_PREFIX, eventId, action, eventSyncDTO.getStatus(), msgVersion, dbVersion);
+            qdrantClientService.deleteEvent(eventId);
+            return;
+        }
+
+        qdrantClientService.upsertEvent(eventSyncDTO);
+    }
+
+    @DltHandler
+    public void handleDlt(
+            ConsumerRecord<String, String> record,
+            @Header(name = KafkaHeaders.EXCEPTION_MESSAGE, required = false) String exceptionMessage,
+            Acknowledgment ack) {
+        log.error("{} [DLT] Lỗi đồng bộ sự kiện Qdrant: topic={}, partition={}, offset={}, key={}, error={}, payload={}",
+                LOG_PREFIX, record.topic(), record.partition(), record.offset(), record.key(),
+                exceptionMessage, record.value());
+        if (ack != null) {
+            ack.acknowledge();
         }
     }
 }

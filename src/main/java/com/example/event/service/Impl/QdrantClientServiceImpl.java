@@ -5,12 +5,12 @@ import com.example.event.config.security.SecurityUtils;
 import com.example.event.constant.EventStatus;
 import com.example.event.dto.CategoryDTO;
 import com.example.event.dto.EventSearchPublicDTO;
+import com.example.event.dto.EventSyncDTO;
 import com.example.event.dto.FileDTO;
 import com.example.event.dto.ProvinceDTO;
 import com.example.event.dto.SparseVectorDTO;
 import com.example.event.dto.request.EventSearchPublicReq;
 import com.example.event.dto.response.KeysetPageResponse;
-import com.example.event.entity.Event;
 import com.example.event.repository.FavoriteRepository;
 import com.example.event.service.GeminiEmbeddingService;
 import com.example.event.service.QdrantClientService;
@@ -177,81 +177,88 @@ public class QdrantClientServiceImpl implements QdrantClientService {
     }
 
     @Override
-    public void upsertEvent(Event event) {
-        if (event == null || event.getId() == null) {
+    public void upsertEvent(EventSyncDTO eventSyncDTO) {
+        if (eventSyncDTO == null || eventSyncDTO.getEventId() == null) {
             return;
         }
 
         // Chỉ lưu các sự kiện PUBLISHED vào Qdrant
-        if (event.getStatus() != EventStatus.PUBLISHED) {
+        if (eventSyncDTO.isDeleted() || eventSyncDTO.getStatus() != EventStatus.PUBLISHED) {
             log.info("[QDRANT] Event {} không ở trạng thái PUBLISHED ({}), xóa khỏi Qdrant nếu có.",
-                    event.getId(), event.getStatus());
-            deleteEvent(event.getId());
+                    eventSyncDTO.getEventId(), eventSyncDTO.getStatus());
+            deleteEvent(eventSyncDTO.getEventId());
             return;
         }
 
         try {
-            String uuid = Ulid.from(event.getId()).toUuid().toString();
+            String eventId = eventSyncDTO.getEventId();
+            String uuid = Ulid.from(eventId).toUuid().toString();
 
             // 1. Chuẩn bị text cho 3 vectors
-            String categoryName = event.getCategory() != null ? event.getCategory().getName() : "";
-            String provinceName = event.getProvince() != null ? event.getProvince().getName() : "";
-            String organizerName = event.getOrganizerName() != null ? event.getOrganizerName() : "";
-            String eventLocation = event.getLocation() != null ? event.getLocation() : "";
+            String categoryName = Objects.requireNonNullElse(eventSyncDTO.getCategoryName(), "");
+            String provinceName = Objects.requireNonNullElse(eventSyncDTO.getProvinceName(), "");
+            String organizerName = Objects.requireNonNullElse(eventSyncDTO.getOrganizerName(), "");
+            String eventLocation = Objects.requireNonNullElse(eventSyncDTO.getLocation(), "");
 
             // Vector 1: core_dense
             String coreText = String.join(" ",
-                    Objects.requireNonNullElse(event.getName(), ""),
+                    Objects.requireNonNullElse(eventSyncDTO.getName(), ""),
                     categoryName,
                     organizerName,
                     provinceName,
                     eventLocation).trim();
 
             // Vector 2: desc_dense
-            String descText = event.getDescriptionText() != null ? event.getDescriptionText() : "";
+            String descText = Objects.requireNonNullElse(eventSyncDTO.getDescriptionText(), "");
 
             List<Float> coreVector = geminiEmbeddingService.getEmbedding(coreText);
             List<Float> descVector = geminiEmbeddingService.getEmbedding(descText);
 
             if (coreVector.isEmpty() && descVector.isEmpty()) {
-                log.warn("[QDRANT] Không thể sinh vector cho event {}. Bỏ qua upsert.", event.getId());
+                log.warn("[QDRANT] Không thể sinh vector cho event {}. Bỏ qua upsert.", eventId);
                 return;
             }
 
             // 2. Chuẩn bị payload
             Map<String, Object> payload = new HashMap<>();
-            payload.put("id", event.getId());
-            payload.put("name", event.getName());
-            payload.put("location", event.getLocation());
-            payload.put("address", event.getAddress());
-            payload.put("status", event.getStatus().name());
-            payload.put("minPrice", event.getMinPrice() != null ? event.getMinPrice() : 0L);
+            payload.put("id", eventId);
+            payload.put("name", eventSyncDTO.getName());
+            payload.put("location", eventSyncDTO.getLocation());
+            payload.put("address", eventSyncDTO.getAddress());
+            payload.put("status", eventSyncDTO.getStatus().name());
+            payload.put("minPrice", eventSyncDTO.getMinPrice() != null ? eventSyncDTO.getMinPrice() : 0L);
             payload.put("organizerName", organizerName);
-
-            if (event.getStartTime() != null) {
-                payload.put("startTime", event.getStartTime().toEpochSecond(VN_OFFSET));
-            }
-            if (event.getEndTime() != null) {
-                payload.put("endTime", event.getEndTime().toEpochSecond(VN_OFFSET));
-            }
-            if (event.getProvince() != null) {
-                payload.put("provinceId", event.getProvince().getId());
-                payload.put("provinceName", event.getProvince().getName());
-            }
-            if (event.getCategory() != null) {
-                payload.put("categoryId", event.getCategory().getId());
-                payload.put("categoryName", event.getCategory().getName());
-            }
-            if (event.getPoster() != null) {
-                payload.put("posterId", event.getPoster().getId());
-                payload.put("posterUrl", event.getPoster().getUrl());
+            if (eventSyncDTO.getVersion() != null) {
+                payload.put("version", eventSyncDTO.getVersion());
             }
 
-            // Vector 3: text_bm25 (Sparse Vector có Field Boosting giữa Core và Description)
+            if (eventSyncDTO.getStartTime() != null) {
+                payload.put("startTime", eventSyncDTO.getStartTime().toEpochSecond(VN_OFFSET));
+            }
+            if (eventSyncDTO.getEndTime() != null) {
+                payload.put("endTime", eventSyncDTO.getEndTime().toEpochSecond(VN_OFFSET));
+            }
+            if (eventSyncDTO.getProvinceId() != null || eventSyncDTO.getProvinceName() != null) {
+                payload.put("provinceId", eventSyncDTO.getProvinceId());
+                payload.put("provinceName", eventSyncDTO.getProvinceName());
+            }
+            if (eventSyncDTO.getCategoryId() != null || eventSyncDTO.getCategoryName() != null) {
+                payload.put("categoryId", eventSyncDTO.getCategoryId());
+                payload.put("categoryName", eventSyncDTO.getCategoryName());
+            }
+            if (eventSyncDTO.getPosterId() != null || eventSyncDTO.getPosterUrl() != null) {
+                payload.put("posterId", eventSyncDTO.getPosterId());
+                payload.put("posterUrl", eventSyncDTO.getPosterUrl());
+            }
+
+            // Vector 3: text_bm25 (Sparse Vector có Field Boosting giữa Core và
+            // Description)
             SparseVectorDTO sparseVector = bm25TokenizerService.toDocumentSparseVector(coreText, descText, 100);
 
-            // 3. Chuẩn bị vector data (Hybrid: 2-Dense Vector Gemini AI + 1-Sparse Vector BM25)
-            // Chỉ lưu những vector thực sự có dữ liệu, không mượn chéo để tránh méo mó điểm xếp hạng
+            // 3. Chuẩn bị vector data (Hybrid: 2-Dense Vector Gemini AI + 1-Sparse Vector
+            // BM25)
+            // Chỉ lưu những vector thực sự có dữ liệu, không mượn chéo để tránh méo mó điểm
+            // xếp hạng
             Map<String, Object> vectors = new HashMap<>();
             if (!coreVector.isEmpty()) {
                 vectors.put("core_dense", coreVector);
@@ -279,10 +286,10 @@ public class QdrantClientServiceImpl implements QdrantClientService {
                     .retrieve()
                     .toBodilessEntity();
 
-            log.info("[QDRANT] Đã upsert point thành công cho eventId={} (uuid={})", event.getId(), uuid);
+            log.info("[QDRANT] Đã upsert point thành công cho eventId={} (uuid={})", eventId, uuid);
 
         } catch (Exception e) {
-            log.error("[QDRANT] Lỗi upsert event {}: {}", event.getId(), e.getMessage(), e);
+            log.error("[QDRANT] Lỗi upsert event {}: {}", eventSyncDTO.getEventId(), e.getMessage(), e);
             throw new RuntimeException("Lỗi đồng bộ Qdrant", e);
         }
     }
@@ -367,7 +374,8 @@ public class QdrantClientServiceImpl implements QdrantClientService {
             boolean hasKeyword = req.getKeyword() != null && !req.getKeyword().trim().isEmpty();
 
             if (hasKeyword) {
-                // === HYBRID SEARCH: DBSF CHUẨN HÓA TỪNG NHÁNH + FORMULA QUERY NHÂN TRỌNG SỐ ===
+                // === HYBRID SEARCH: DBSF CHUẨN HÓA TỪNG NHÁNH + FORMULA QUERY NHÂN TRỌNG SỐ
+                // ===
                 String keyword = req.getKeyword().trim();
                 List<Float> queryDense = geminiEmbeddingService.getEmbedding(keyword);
                 SparseVectorDTO querySparse = bm25TokenizerService.toQuerySparseVector(keyword);
@@ -375,7 +383,8 @@ public class QdrantClientServiceImpl implements QdrantClientService {
                 List<Map<String, Object>> prefetchList = new ArrayList<>();
                 List<Map<String, Object>> formulaSum = new ArrayList<>();
 
-                // Prefetch limit động theo offset + fetchLimit để đảm bảo phân trang sâu không bị hụt kết quả
+                // Prefetch limit động theo offset + fetchLimit để đảm bảo phân trang sâu không
+                // bị hụt kết quả
                 int prefetchLimit = Math.max(100, offset + fetchLimit + 20);
 
                 if (!queryDense.isEmpty()) {
@@ -388,7 +397,8 @@ public class QdrantClientServiceImpl implements QdrantClientService {
                                     "limit", prefetchLimit)),
                             "query", Map.of("fusion", "dbsf"),
                             "limit", prefetchLimit));
-                    formulaSum.add(Map.of("mult", List.of(qdrantConfig.getWeightCoreDense(), "$score[" + coreIdx + "]")));
+                    formulaSum
+                            .add(Map.of("mult", List.of(qdrantConfig.getWeightCoreDense(), "$score[" + coreIdx + "]")));
 
                     // Nhánh 1: desc_dense (chuẩn hóa DBSF)
                     int descIdx = prefetchList.size();
@@ -399,7 +409,8 @@ public class QdrantClientServiceImpl implements QdrantClientService {
                                     "limit", prefetchLimit)),
                             "query", Map.of("fusion", "dbsf"),
                             "limit", prefetchLimit));
-                    formulaSum.add(Map.of("mult", List.of(qdrantConfig.getWeightDescDense(), "$score[" + descIdx + "]")));
+                    formulaSum
+                            .add(Map.of("mult", List.of(qdrantConfig.getWeightDescDense(), "$score[" + descIdx + "]")));
                 }
 
                 if (querySparse != null && !querySparse.isEmpty()) {
@@ -414,7 +425,8 @@ public class QdrantClientServiceImpl implements QdrantClientService {
                                     "limit", prefetchLimit)),
                             "query", Map.of("fusion", "dbsf"),
                             "limit", prefetchLimit));
-                    formulaSum.add(Map.of("mult", List.of(qdrantConfig.getWeightTextBm25(), "$score[" + bm25Idx + "]")));
+                    formulaSum
+                            .add(Map.of("mult", List.of(qdrantConfig.getWeightTextBm25(), "$score[" + bm25Idx + "]")));
                 }
 
                 Map<String, Object> queryBody = new HashMap<>();

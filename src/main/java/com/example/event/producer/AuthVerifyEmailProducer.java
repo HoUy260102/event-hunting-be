@@ -1,10 +1,8 @@
 package com.example.event.producer;
 
-import com.example.event.config.RedisStreamConfig;
+import com.example.event.config.KafkaTopicConfig;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.data.redis.connection.stream.RecordId;
-import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Component;
 
 import java.util.Map;
@@ -23,7 +21,7 @@ public class AuthVerifyEmailProducer {
                     "verifyToken", verifyToken
             );
 
-            outboxService.publish("USER", email, "AUTH_VERIFY_EMAIL", RedisStreamConfig.AUTH_STREAM_KEY, fields);
+            outboxService.publish("USER", email, "AUTH_VERIFY_EMAIL", KafkaTopicConfig.AUTH_VERIFY_EMAIL_TOPIC, fields);
             log.info("[AUTH-PRODUCER] Queued verify email qua Outbox (email={})", email);
         } catch (Exception e) {
             log.error("[AUTH-PRODUCER] Lỗi lưu verify email vào Outbox: {}", e.getMessage(), e);

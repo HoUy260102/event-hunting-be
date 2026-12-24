@@ -19,6 +19,24 @@ public interface ConsumerIdempotencyRepository extends JpaRepository<ConsumerIde
     @Query(value = """
             INSERT IGNORE INTO consumer_idempotency (
                 id, consumer_group, idempotency_key, status, lock_token,
+                locked_until, expires_at, completed_at, created_at, updated_at
+            ) VALUES (
+                :id, :consumerGroup, :idempotencyKey, 'COMPLETED', NULL,
+                NOW(6), DATE_ADD(NOW(6), INTERVAL :ttlSeconds SECOND), NOW(6), NOW(6), NOW(6)
+            )
+            """, nativeQuery = true)
+    int insertIgnoreCompleted(
+            @Param("id") String id,
+            @Param("consumerGroup") String consumerGroup,
+            @Param("idempotencyKey") String idempotencyKey,
+            @Param("ttlSeconds") long ttlSeconds
+    );
+
+    @Transactional
+    @Modifying
+    @Query(value = """
+            INSERT IGNORE INTO consumer_idempotency (
+                id, consumer_group, idempotency_key, status, lock_token,
                 locked_until, expires_at, created_at, updated_at
             ) VALUES (
                 :id, :consumerGroup, :idempotencyKey, 'PROCESSING', :lockToken,

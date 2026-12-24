@@ -328,7 +328,8 @@ public class AuthServiceImpl implements AuthService {
         user.setUpdatedBy(id);
         userRepository.save(user);
 
-        // Xóa cooldown gửi lại khi tài khoản đã xác thực thành công
+        // Xóa token xác thực và cooldown gửi lại khi tài khoản đã xác thực thành công
+        redisService.del(verifyKey);
         redisService.del(RESEND_VERIFY_COOLDOWN_PREFIX + user.getEmail().toLowerCase());
     }
 
@@ -659,8 +660,8 @@ public class AuthServiceImpl implements AuthService {
         // Việc ghi đè key này đồng nghĩa OTP cũ (nếu có) bị hủy bỏ ngay lập tức
         redisService.set(FORGOT_OTP_PREFIX + resetToken, otp, FORGOT_PASSWORD_OTP_TTL_SECONDS);
 
-        // Gửi email chứa mã OTP qua Outbox Pattern + Redis Stream (Asynchronous)
-        authForgotPasswordProducer.sendForgotPasswordOtpEmail(email, otp);
+        // Gửi email chứa mã OTP qua Outbox Pattern + Kafka (Asynchronous)
+        authForgotPasswordProducer.sendForgotPasswordOtpEmail(email, otp, resetToken);
 
         // Lưu cooldown 60 giây ngăn spam
         redisService.set(cooldownKey, "1", FORGOT_PASSWORD_COOLDOWN_SECONDS);
@@ -728,9 +729,13 @@ public class AuthServiceImpl implements AuthService {
             throw new AppException(ErrorCode.OTP_NOT_VERIFIED);
         }
 
-        // 3. Tìm user và cập nhật mật khẩu mới
-        User user = Optional.ofNullable(userRepository.findUserByEmail(tokenData.getEmail()))
+        // 3. Khóa dòng user theo email và kiểm tra lại token sau khi lấy lock để chống double-submit
+        User user = Optional.ofNullable(userRepository.findUserByEmailForUpdate(tokenData.getEmail()))
                 .orElseThrow(() -> new AppException(ErrorCode.USER_NOT_FOUND));
+
+        if (!redisService.exists(FORGOT_TOKEN_PREFIX + resetToken)) {
+            throw new AppException(ErrorCode.RESET_TOKEN_INVALID);
+        }
 
         if (user.getDeletedAt() != null || user.getStatus() == UserStatus.DELETED) {
             throw new AppException(ErrorCode.USER_NOT_FOUND);
@@ -758,7 +763,6 @@ public class AuthServiceImpl implements AuthService {
 
         // 4. Xóa token phiên khỏi Redis
         redisService.del(FORGOT_TOKEN_PREFIX + resetToken);
-
         log.info("[FORGOT-PASSWORD] Đặt lại mật khẩu thành công cho user {}", user.getEmail());
     }
 }

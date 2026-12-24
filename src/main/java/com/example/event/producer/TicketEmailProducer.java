@@ -1,13 +1,11 @@
 package com.example.event.producer;
 
-import com.example.event.config.RedisStreamConfig;
+import com.example.event.config.KafkaTopicConfig;
 import com.example.event.dto.TicketEmailMessage;
 import com.example.event.dto.TicketSummaryDTO;
 import com.example.event.entity.User;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.data.redis.connection.stream.RecordId;
-import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Component;
 
 import java.util.List;
@@ -53,7 +51,7 @@ public class TicketEmailProducer {
             Map<String, String> fields = TicketEmailMessage.toBatchMap(
                     reservationId, reservationCode, user.getEmail(), user.getName(), msgs);
 
-            outboxService.publish("RESERVATION", reservationId, "TICKET_EMAIL_BATCH", RedisStreamConfig.STREAM_KEY, fields);
+            outboxService.publish("RESERVATION", reservationId, "TICKET_EMAIL_BATCH", KafkaTopicConfig.TICKET_EMAIL_TOPIC, fields);
             log.info("[TICKET-PRODUCER] Queued {} vé qua Outbox (reservation={})", tickets.size(), reservationId);
         } catch (Exception e) {
             log.error("[TICKET-PRODUCER] Lỗi lưu vé vào Outbox: {}", e.getMessage(), e);

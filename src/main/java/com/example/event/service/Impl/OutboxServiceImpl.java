@@ -13,7 +13,6 @@ import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.LocalDateTime;
-import java.util.Map;
 
 @Slf4j
 @Service
@@ -25,9 +24,9 @@ public class OutboxServiceImpl implements OutboxService {
 
     @Override
     @Transactional(propagation = Propagation.MANDATORY)
-    public void publish(String aggregateType, String aggregateId, String eventType, String destination, Map<String, String> payloadMap) {
+    public void publish(String aggregateType, String aggregateId, String eventType, String destination, Object payload) {
         try {
-            String jsonPayload = objectMapper.writeValueAsString(payloadMap);
+            String jsonPayload = objectMapper.writeValueAsString(payload);
             OutboxMessage message = OutboxMessage.builder()
                     .aggregateType(aggregateType)
                     .aggregateId(aggregateId)

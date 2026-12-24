@@ -23,4 +23,14 @@ public interface ConsumerIdempotencyService {
             Duration retentionTtl,
             Runnable action
     );
+
+    /**
+     * Ghi nhận idempotency trạng thái COMPLETED trực tiếp trong transaction DB hiện tại.
+     * Nếu key đã tồn tại thì trả về false để caller bỏ qua xử lý trùng.
+     */
+    boolean tryMarkCompletedInTransaction(
+            String consumerGroup,
+            String idempotencyKey,
+            Duration retentionTtl
+    );
 }

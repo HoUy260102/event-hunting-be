@@ -1,10 +1,14 @@
 package com.example.event.repository;
 
 import com.example.event.entity.User;
-import io.lettuce.core.dynamic.annotation.Param;
+import jakarta.persistence.LockModeType;
+import jakarta.persistence.QueryHint;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.JpaSpecificationExecutor;
+import org.springframework.data.jpa.repository.Lock;
 import org.springframework.data.jpa.repository.Query;
+import org.springframework.data.jpa.repository.QueryHints;
+import org.springframework.data.repository.query.Param;
 
 public interface UserRepository extends JpaRepository<User, String>, JpaSpecificationExecutor<User> {
     @Query("""
@@ -21,6 +25,13 @@ public interface UserRepository extends JpaRepository<User, String>, JpaSpecific
             "LEFT JOIN FETCH r.permissions " +
             "WHERE u.id = :id")
     User findUserByIdWithDetails(@Param("id") String id);
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @QueryHints(@QueryHint(name = "jakarta.persistence.lock.timeout", value = "3000"))
+    @Query("SELECT u FROM User u WHERE u.email = :email")
+    User findUserByEmailForUpdate(@Param("email") String email);
+
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @QueryHints(@QueryHint(name = "jakarta.persistence.lock.timeout", value = "3000"))
     @Query("SELECT u FROM User u " +
             "LEFT JOIN FETCH u.avatar a " +
             "LEFT JOIN FETCH u.role r " +

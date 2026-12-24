@@ -13,6 +13,9 @@ import java.util.List;
 public interface EventRepository extends JpaRepository<Event, String>, JpaSpecificationExecutor<Event> {
     Event findEventById(String id);
 
+    @Query("SELECT e.version FROM Event e WHERE e.id = :id")
+    Long findVersionById(@Param("id") String id);
+
     @Query("SELECT e FROM Event e " +
             "LEFT JOIN FETCH e.poster " +
             "LEFT JOIN FETCH e.province " +

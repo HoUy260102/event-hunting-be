@@ -154,6 +154,7 @@ public enum ErrorCode {
 
     DUPLICATE_PAYMENT_REQUEST_IN_PROGRESS(HttpStatus.CONFLICT, "Yêu cầu tạo thanh toán đang được xử lý. Vui lòng không bấm liên tục và đợi trong giây lát."),
     RESERVATION_LOCK_FAILED(HttpStatus.CONFLICT, "Đơn đặt chỗ đang được xử lý. Vui lòng đợi trong giây lát và thử lại."),
+    QDRANT_SYNC_LOCK_FAILED(HttpStatus.CONFLICT, "Sự kiện đang được đồng bộ sang Qdrant. Vui lòng thử lại sau giây lát."),
     SHOW_SYNCING_IN_PROGRESS(HttpStatus.SERVICE_UNAVAILABLE, "Suất diễn đang được đồng bộ tồn kho trong giây lát. Vui lòng thử lại sau 1-2 giây."),
 
     CAPTCHA_INVALID(HttpStatus.BAD_REQUEST, "Xác thực bảo vệ (Captcha) không hợp lệ hoặc đã hết hạn. Vui lòng thử lại."),

@@ -2,6 +2,7 @@ package com.example.event.service.Impl;
 
 import com.example.event.constant.EventStatus;
 import com.example.event.entity.Event;
+import com.example.event.mapper.EventMapper;
 import com.example.event.repository.EventRepository;
 import com.example.event.service.QdrantClientService;
 import com.example.event.service.QdrantDataMigrationService;
@@ -22,6 +23,7 @@ public class QdrantDataMigrationServiceImpl implements QdrantDataMigrationServic
 
     private final EventRepository eventRepository;
     private final QdrantClientService qdrantClientService;
+    private final EventMapper eventMapper;
 
     private static final int BATCH_SIZE = 20;
 
@@ -49,7 +51,7 @@ public class QdrantDataMigrationServiceImpl implements QdrantDataMigrationServic
 
             for (Event event : eventPage.getContent()) {
                 try {
-                    qdrantClientService.upsertEvent(event);
+                    qdrantClientService.upsertEvent(eventMapper.toSyncDTO(event, "UPSERT"));
                     totalIndexed++;
                     // Giữ nhịp 100ms giữa các sự kiện để bảo vệ hạn mức Gemini Embedding API
                     Thread.sleep(100);

@@ -1,6 +1,6 @@
 package com.example.event.producer;
 
-import com.example.event.config.RedisStreamConfig;
+import com.example.event.config.KafkaTopicConfig;
 import com.example.event.service.OutboxService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -26,7 +26,7 @@ public class ReservationInventoryProducer {
                     "RESERVATION",
                     reservationId,
                     "RESERVATION_INVENTORY_DEDUCT",
-                    RedisStreamConfig.RESERVATION_INVENTORY_STREAM_KEY,
+                    KafkaTopicConfig.RESERVATION_INVENTORY_TOPIC,
                     fields);
 
             log.info("[RESERVATION-PRODUCER] Queued trừ tồn kho qua Outbox (reservationId={}, showId={})",

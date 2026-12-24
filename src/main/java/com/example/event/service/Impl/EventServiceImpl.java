@@ -239,14 +239,14 @@ public class EventServiceImpl implements EventService {
         event.setStatus(newStatus);
         event.setUpdatedAt(LocalDateTime.now());
         event.setUpdatedBy(updatorId);
-        eventRepository.save(event);
-        log.info("[EVENT] Cập nhật trạng thái sự kiện: eventId={}, oldStatus={}, newStatus={}, updatorId={}",
-                id, oldStatus, newStatus, updatorId);
+        Event savedEvent = eventRepository.saveAndFlush(event);
+        log.info("[EVENT] Cập nhật trạng thái sự kiện: eventId={}, oldStatus={}, newStatus={}, version={}, updatorId={}",
+                id, oldStatus, newStatus, savedEvent.getVersion(), updatorId);
 
         if (newStatus == EventStatus.PUBLISHED) {
-            eventQdrantProducer.syncEvent(id, "UPSERT");
+            eventQdrantProducer.syncEvent(savedEvent, "UPSERT");
         } else if (oldStatus == EventStatus.PUBLISHED) {
-            eventQdrantProducer.syncEvent(id, "DELETE");
+            eventQdrantProducer.syncEvent(savedEvent, "DELETE");
         }
     }
 
@@ -437,7 +437,7 @@ public class EventServiceImpl implements EventService {
                 savedEvent.getId(), savedEvent.getName(), updatorId);
 
         if (savedEvent.getStatus() == EventStatus.PUBLISHED) {
-            eventQdrantProducer.syncEvent(savedEvent.getId(), "UPSERT");
+            eventQdrantProducer.syncEvent(savedEvent, "UPSERT");
         }
 
         return eventMapper.toDTO(savedEvent);

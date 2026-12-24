@@ -1,13 +1,13 @@
 package com.example.event.consumer;
 
-import com.example.event.config.RedisStreamConfig;
+import com.example.event.config.KafkaTopicConfig;
 import com.example.event.constant.ErrorCode;
-import com.example.event.constant.IdempotencyExecutionResult;
 import com.example.event.constant.ReservationStatus;
 import com.example.event.dto.SeatSocketDTO;
 import com.example.event.entity.Reservation;
 import com.example.event.entity.ReservationItem;
 import com.example.event.exception.AppException;
+import com.example.event.exception.NonRetryableMessageException;
 import com.example.event.repository.ReservationRepository;
 import com.example.event.repository.SeatRepository;
 import com.example.event.repository.TicketTierRepository;
@@ -17,11 +17,18 @@ import com.example.event.service.DistributedLockService;
 import com.example.event.service.LockService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.data.redis.connection.stream.MapRecord;
-import org.springframework.data.redis.core.StringRedisTemplate;
-import org.springframework.data.redis.stream.StreamListener;
+import org.apache.kafka.clients.consumer.ConsumerRecord;
+import org.springframework.kafka.annotation.DltHandler;
+import org.springframework.kafka.annotation.KafkaListener;
+import org.springframework.kafka.annotation.RetryableTopic;
+import org.springframework.kafka.retrytopic.TopicSuffixingStrategy;
+import org.springframework.kafka.support.Acknowledgment;
+import org.springframework.kafka.support.KafkaHeaders;
+import org.springframework.messaging.handler.annotation.Header;
 import org.springframework.messaging.simp.SimpMessagingTemplate;
+import org.springframework.retry.annotation.Backoff;
 import org.springframework.stereotype.Component;
+import org.springframework.util.StringUtils;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.Duration;
@@ -31,10 +38,9 @@ import java.util.*;
 @Slf4j
 @Component
 @RequiredArgsConstructor
-public class ReservationInventoryConsumer
-        implements StreamListener<String, MapRecord<String, String, String>> {
+public class ReservationInventoryConsumer {
 
-    private final StringRedisTemplate stringRedisTemplate;
+    private final KafkaConsumerSupport consumerSupport;
     private final ConsumerIdempotencyService consumerIdempotencyService;
     private final DistributedLockService distributedLockService;
     private final TransactionTemplate transactionTemplate;
@@ -45,99 +51,97 @@ public class ReservationInventoryConsumer
     private final LockService lockService;
     private final SimpMessagingTemplate messagingTemplate;
 
+    private static final String LOG_PREFIX = "[RESERVATION-CONSUMER]";
     private static final String CONSUMER_GROUP = "RESERVATION_INVENTORY";
     private static final String CONSUMER_ACTOR = "inventory-consumer";
     private static final String RESERVATION_LOCK_KEY_FORMAT = "RESERVATION_LOCK:%s";
     private static final long RESERVATION_LOCK_WAIT_SECONDS = 2L;
     private static final long RESERVATION_LOCK_LEASE_SECONDS = 10L;
-    private static final Duration LOCK_TIMEOUT = Duration.ofMinutes(2);
     private static final Duration COMPLETED_TTL = Duration.ofDays(7);
 
-    @Override
-    public void onMessage(MapRecord<String, String, String> record) {
-        String recordId = record.getId().getValue();
-        Map<String, String> value = record.getValue();
-
-        if ("1".equals(value.get("_init"))) {
-            ack(record);
-            return;
-        }
-
+    @RetryableTopic(attempts = "3", backoff = @Backoff(delay = 3_000, multiplier = 3.0), numPartitions = "1", concurrency = "1", replicationFactor = "1", topicSuffixingStrategy = TopicSuffixingStrategy.SUFFIX_WITH_INDEX_VALUE, retryTopicSuffix = "-retry", dltTopicSuffix = "-dlt", exclude = {
+            NonRetryableMessageException.class, IllegalArgumentException.class, NullPointerException.class })
+    @KafkaListener(topics = KafkaTopicConfig.RESERVATION_INVENTORY_TOPIC, groupId = KafkaTopicConfig.RESERVATION_INVENTORY_GROUP, concurrency = "3")
+    public void onMessage(ConsumerRecord<String, String> record, Acknowledgment ack) {
+        Map<String, String> value = consumerSupport.parsePayloadMap(record);
         String reservationId = value.get("reservationId");
-        String outboxId = value.get("_outboxId");
-        if (reservationId == null || reservationId.isBlank() || outboxId == null || outboxId.isBlank()) {
-            log.error("[RESERVATION-CONSUMER] Thiếu reservationId hoặc _outboxId trong record={}, tiến hành ACK để bỏ qua.",
-                    recordId);
-            ack(record);
-            return;
+        String outboxId = consumerSupport.extractOutboxId(record, value);
+        if (!StringUtils.hasText(reservationId)) {
+            throw new NonRetryableMessageException(LOG_PREFIX + " Thiếu reservationId");
+        }
+        if (!StringUtils.hasText(outboxId)) {
+            throw new NonRetryableMessageException(LOG_PREFIX + " Thiếu _outboxId");
         }
 
-        try {
-            IdempotencyExecutionResult result = consumerIdempotencyService.executeIdempotently(
-                    CONSUMER_GROUP,
-                    outboxId,
-                    LOCK_TIMEOUT,
-                    COMPLETED_TTL,
-                    () -> processReservationInventory(reservationId));
+        log.info("{} Bắt đầu xử lý topic={}, partition={}, offset={}, reservationId={}, outboxId={}",
+                LOG_PREFIX, record.topic(), record.partition(), record.offset(), reservationId, outboxId);
 
-            switch (result) {
-                case EXECUTED -> {
-                    ack(record);
-                    log.info("[RESERVATION-CONSUMER] Xử lý xong record={}, outboxId={}, reservationId={}",
-                            recordId, outboxId, reservationId);
-                }
-                case ALREADY_COMPLETED -> {
-                    log.info("[RESERVATION-CONSUMER] Reservation {} (outboxId={}) đã xử lý trước đó. ACK record={}",
-                            reservationId, outboxId, recordId);
-                    ack(record);
-                }
-                case IN_PROGRESS -> log.warn(
-                        "[RESERVATION-CONSUMER] Reservation {} (outboxId={}) đang được worker khác xử lý. Bỏ qua record={}",
-                        reservationId, outboxId, recordId);
-            }
-        } catch (Exception e) {
-            log.error("[RESERVATION-CONSUMER] Xử lý thất bại record={}, reservationId={}: {}",
-                    recordId, reservationId, e.getMessage(), e);
+        processReservationInventory(reservationId, outboxId);
+        ack.acknowledge();
+        log.info("{} Hoàn tất xử lý topic={}, partition={}, offset={}, reservationId={}, outboxId={}",
+                LOG_PREFIX, record.topic(), record.partition(), record.offset(), reservationId, outboxId);
+    }
+
+    @DltHandler
+    public void handleDlt(
+            ConsumerRecord<String, String> record,
+            @Header(name = KafkaHeaders.EXCEPTION_MESSAGE, required = false) String exceptionMessage,
+            Acknowledgment ack) {
+        log.error("{} [DLT] Lỗi xử lý trừ kho reservation: topic={}, partition={}, offset={}, key={}, error={}, payload={}",
+                LOG_PREFIX, record.topic(), record.partition(), record.offset(), record.key(),
+                exceptionMessage, record.value());
+        if (ack != null) {
+            ack.acknowledge();
         }
     }
 
-    private void processReservationInventory(String reservationId) {
+    private void processReservationInventory(String reservationId, String outboxId) {
         String lockKey = String.format(RESERVATION_LOCK_KEY_FORMAT, reservationId);
         distributedLockService.executeWithLock(
                 lockKey,
                 RESERVATION_LOCK_WAIT_SECONDS,
                 RESERVATION_LOCK_LEASE_SECONDS,
                 ErrorCode.RESERVATION_LOCK_FAILED,
-                () -> {
-                    try {
-                        ConfirmOutcome outcome = transactionTemplate.execute(
-                                status -> confirmInventoryInTransaction(reservationId));
-                        if (outcome != null && outcome.confirmed()) {
-                            publishConfirmedNotifications(reservationId, outcome);
-                        }
-                    } catch (AppException ex) {
-                        ReservationStatus targetStatus = mapRejectionStatus(ex.getErrorCode());
-                        if (targetStatus == null) {
-                            throw ex;
-                        }
-                        String reason = ex.getMessage() != null ? ex.getMessage() : ex.getErrorCode().getMessage();
-                        log.warn("[RESERVATION-CONSUMER] Từ chối reservation {} ({}): {}",
-                                reservationId, ex.getErrorCode(), reason);
-                        handleRejection(reservationId, targetStatus, reason);
-                    }
-                    return null;
-                });
+                () -> executeInventoryFlow(reservationId, outboxId));
     }
 
-    private ConfirmOutcome confirmInventoryInTransaction(String reservationId) {
+    private void executeInventoryFlow(String reservationId, String outboxId) {
+        try {
+            ConfirmOutcome outcome = transactionTemplate.execute(
+                    status -> confirmInventoryInTransaction(reservationId, outboxId));
+            if (outcome != null && outcome.confirmed()) {
+                publishConfirmedNotifications(reservationId, outcome);
+            }
+        } catch (AppException ex) {
+            ReservationStatus targetStatus = mapRejectionStatus(ex.getErrorCode());
+            if (targetStatus == null) {
+                throw ex;
+            }
+            String reason = ex.getMessage() != null ? ex.getMessage() : ex.getErrorCode().getMessage();
+            log.warn("{} Từ chối reservation {} ({}): {}",
+                    LOG_PREFIX, reservationId, ex.getErrorCode(), reason);
+            ReleasePayload releasePayload = handleRejection(reservationId, outboxId, targetStatus);
+            if (releasePayload != null) {
+                publishFailedNotifications(reservationId, releasePayload.code(), targetStatus, reason);
+            }
+        }
+    }
+
+    private ConfirmOutcome confirmInventoryInTransaction(String reservationId, String outboxId) {
+        if (!consumerIdempotencyService.tryMarkCompletedInTransaction(CONSUMER_GROUP, outboxId, COMPLETED_TTL)) {
+            log.info("{} Đã xử lý trước đó (outboxId={}), bỏ qua trừ kho reservation={}.",
+                    LOG_PREFIX, outboxId, reservationId);
+            return ConfirmOutcome.skipped();
+        }
+
         Reservation reservation = reservationRepository.findReservationByIdForUpdate(reservationId);
         if (reservation == null || reservation.getDeletedAt() != null) {
-            log.warn("[RESERVATION-CONSUMER] Không tìm thấy reservation {}", reservationId);
+            log.warn("{} Không tìm thấy reservation {}", LOG_PREFIX, reservationId);
             return ConfirmOutcome.skipped();
         }
         if (reservation.getStatus() != ReservationStatus.WAITING_INVENTORY) {
-            log.info("[RESERVATION-CONSUMER] Reservation {} đang ở trạng thái {}, bỏ qua trừ kho.",
-                    reservationId, reservation.getStatus());
+            log.info("{} Reservation {} đang ở trạng thái {}, bỏ qua trừ kho.",
+                    LOG_PREFIX, reservationId, reservation.getStatus());
             return ConfirmOutcome.skipped();
         }
 
@@ -196,13 +200,19 @@ public class ReservationInventoryConsumer
         return ConfirmOutcome.confirmed(showId, userId, reservation.getCode(), seatCodes);
     }
 
-    private void handleRejection(String reservationId, ReservationStatus targetStatus, String reason) {
-        ReleasePayload releasePayload = transactionTemplate.execute(status -> {
+    private ReleasePayload handleRejection(String reservationId, String outboxId, ReservationStatus targetStatus) {
+        return transactionTemplate.execute(status -> {
+            if (!consumerIdempotencyService.tryMarkCompletedInTransaction(CONSUMER_GROUP, outboxId, COMPLETED_TTL)) {
+                log.info("{} Đã xử lý trước đó (outboxId={}), bỏ qua từ chối reservation={}.",
+                        LOG_PREFIX, outboxId, reservationId);
+                return null;
+            }
+
             Reservation reservation = reservationRepository.findReservationByIdForUpdate(reservationId);
             if (reservation == null || reservation.getStatus() != ReservationStatus.WAITING_INVENTORY) {
                 return null;
             }
-            String showId = reservation.getShow() != null ? reservation.getShow().getId() : null;
+            String showId = reservation.getShow().getId();
             List<ReservationItem> items = new ArrayList<>(reservation.getItems());
             List<ReservationItem> seatedItems = items.stream()
                     .filter(item -> item.getSeat() != null)
@@ -216,21 +226,16 @@ public class ReservationInventoryConsumer
             reservation.setUpdatedAt(LocalDateTime.now());
             reservationRepository.save(reservation);
 
-            return new ReleasePayload(showId, reservation.getCode(), reservation.getLockToken(), seatedItems,
-                    unassignedItems);
-        });
+            // Nhả khóa tạm trên Redis ở cuối transaction sau khi toàn bộ SQL đã hoàn tất
+            if (!seatedItems.isEmpty()) {
+                lockService.unlockSeatsReservationItem(showId, seatedItems, reservation.getLockToken());
+            }
+            if (!unassignedItems.isEmpty()) {
+                lockService.releaseUnassignedReservationItem(showId, unassignedItems);
+            }
 
-        if (releasePayload != null && releasePayload.showId() != null) {
-            if (!releasePayload.seatedItems().isEmpty()) {
-                lockService.unlockSeatsReservationItem(
-                        releasePayload.showId(), releasePayload.seatedItems(), releasePayload.lockToken());
-            }
-            if (!releasePayload.unassignedItems().isEmpty()) {
-                lockService.releaseUnassignedReservationItem(
-                        releasePayload.showId(), releasePayload.unassignedItems());
-            }
-            publishStatusNotification(reservationId, releasePayload.code(), targetStatus, reason);
-        }
+            return new ReleasePayload(reservation.getCode());
+        });
     }
 
     private void publishConfirmedNotifications(String reservationId, ConfirmOutcome outcome) {
@@ -249,6 +254,14 @@ public class ReservationInventoryConsumer
                 "Đơn đặt chỗ đã sẵn sàng thanh toán.");
     }
 
+    private void publishFailedNotifications(
+            String reservationId,
+            String code,
+            ReservationStatus targetStatus,
+            String reason) {
+        publishStatusNotification(reservationId, code, targetStatus, reason);
+    }
+
     private void publishStatusNotification(
             String reservationId,
             String code,
@@ -260,13 +273,6 @@ public class ReservationInventoryConsumer
         payload.put("status", status.name());
         payload.put("message", message);
         messagingTemplate.convertAndSend("/topic/reservations/" + reservationId + "/status", payload);
-    }
-
-    private void ack(MapRecord<String, String, String> record) {
-        stringRedisTemplate.opsForStream().acknowledge(
-                RedisStreamConfig.RESERVATION_INVENTORY_STREAM_KEY,
-                RedisStreamConfig.RESERVATION_INVENTORY_GROUP_NAME,
-                record.getId());
     }
 
     private ReservationStatus mapRejectionStatus(ErrorCode errorCode) {
@@ -291,7 +297,6 @@ public class ReservationInventoryConsumer
         }
     }
 
-    private record ReleasePayload(String showId, String code, String lockToken,
-            List<ReservationItem> seatedItems, List<ReservationItem> unassignedItems) {
+    private record ReleasePayload(String code) {
     }
 }

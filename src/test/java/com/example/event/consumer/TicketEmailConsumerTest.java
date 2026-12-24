@@ -1,27 +1,27 @@
 package com.example.event.consumer;
 
-import com.example.event.config.RedisStreamConfig;
+import com.example.event.config.KafkaTopicConfig;
 import com.example.event.constant.IdempotencyExecutionResult;
 import com.example.event.dto.TicketEmailMessage;
+import com.example.event.exception.RetryableInProgressException;
 import com.example.event.service.ConsumerIdempotencyService;
 import com.example.event.service.TicketMailService;
 import com.example.event.service.TicketPdfService;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
-import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
-import org.springframework.data.redis.connection.stream.MapRecord;
-import org.springframework.data.redis.connection.stream.RecordId;
-import org.springframework.data.redis.core.StreamOperations;
-import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.kafka.support.Acknowledgment;
 
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
@@ -35,26 +35,24 @@ class TicketEmailConsumerTest {
     private TicketMailService ticketMailService;
 
     @Mock
-    private StringRedisTemplate stringRedisTemplate;
-
-    @Mock
-    private StreamOperations<String, Object, Object> streamOperations;
-
-    @Mock
     private ConsumerIdempotencyService consumerIdempotencyService;
 
-    @InjectMocks
+    @Mock
+    private Acknowledgment acknowledgment;
+
+    private final ObjectMapper objectMapper = new ObjectMapper();
     private TicketEmailConsumer ticketEmailConsumer;
 
     @BeforeEach
     void setUp() {
-        lenient().when(stringRedisTemplate.opsForStream()).thenReturn(streamOperations);
+        KafkaConsumerSupport consumerSupport = new KafkaConsumerSupport(objectMapper, consumerIdempotencyService);
+        ticketEmailConsumer = new TicketEmailConsumer(ticketPdfService, ticketMailService, consumerSupport);
     }
 
     @Test
     @DisplayName("Should generate PDFs, send email, and ACK when EXECUTED using _outboxId")
-    void onMessage_Executed_Ack() {
-        MapRecord<String, String, String> record = sampleRecord("res-001", "outbox-1", "1-0");
+    void onMessage_Executed_Ack() throws Exception {
+        ConsumerRecord<String, String> record = sampleRecord("res-001", "outbox-1", 1L);
 
         when(ticketPdfService.generatePdf(any())).thenReturn(new byte[]{1, 2, 3});
         when(consumerIdempotencyService.executeIdempotently(
@@ -65,60 +63,59 @@ class TicketEmailConsumerTest {
                     return IdempotencyExecutionResult.EXECUTED;
                 });
 
-        ticketEmailConsumer.onMessage(record);
+        ticketEmailConsumer.onMessage(record, acknowledgment);
 
         verify(ticketPdfService).generatePdf(any());
         verify(ticketMailService).sendAllTickets(anyList(), anyList());
-        verify(streamOperations).acknowledge(
-                RedisStreamConfig.STREAM_KEY, RedisStreamConfig.GROUP_NAME, RecordId.of("1-0"));
+        verify(acknowledgment).acknowledge();
     }
 
     @Test
     @DisplayName("Should skip sending and ACK when ALREADY_COMPLETED")
-    void onMessage_AlreadyCompleted_AckWithoutResending() {
-        MapRecord<String, String, String> record = sampleRecord("res-001", "outbox-2", "2-0");
+    void onMessage_AlreadyCompleted_AckWithoutResending() throws Exception {
+        ConsumerRecord<String, String> record = sampleRecord("res-001", "outbox-2", 2L);
 
         when(consumerIdempotencyService.executeIdempotently(
                 eq("TICKET_EMAIL"), eq("outbox-2"), eq(Duration.ofMinutes(2)), eq(Duration.ofDays(7)), any()))
                 .thenReturn(IdempotencyExecutionResult.ALREADY_COMPLETED);
 
-        ticketEmailConsumer.onMessage(record);
+        ticketEmailConsumer.onMessage(record, acknowledgment);
 
         verifyNoInteractions(ticketPdfService, ticketMailService);
-        verify(streamOperations).acknowledge(
-                RedisStreamConfig.STREAM_KEY, RedisStreamConfig.GROUP_NAME, RecordId.of("2-0"));
+        verify(acknowledgment).acknowledge();
     }
 
     @Test
-    @DisplayName("Should not ACK when IN_PROGRESS")
-    void onMessage_InProgress_NoAck() {
-        MapRecord<String, String, String> record = sampleRecord("res-001", "outbox-3", "3-0");
+    @DisplayName("Should throw RetryableInProgressException and not ACK when IN_PROGRESS")
+    void onMessage_InProgress_ThrowsRetryable() throws Exception {
+        ConsumerRecord<String, String> record = sampleRecord("res-001", "outbox-3", 3L);
 
         when(consumerIdempotencyService.executeIdempotently(
                 eq("TICKET_EMAIL"), eq("outbox-3"), eq(Duration.ofMinutes(2)), eq(Duration.ofDays(7)), any()))
                 .thenReturn(IdempotencyExecutionResult.IN_PROGRESS);
 
-        ticketEmailConsumer.onMessage(record);
+        assertThrows(RetryableInProgressException.class,
+                () -> ticketEmailConsumer.onMessage(record, acknowledgment));
 
-        verifyNoInteractions(ticketPdfService, ticketMailService);
-        verify(streamOperations, never()).acknowledge(anyString(), anyString(), any(RecordId.class));
+        verifyNoInteractions(ticketPdfService, ticketMailService, acknowledgment);
     }
 
     @Test
-    @DisplayName("Should not ACK when execution throws exception")
-    void onMessage_Failure_NoAck() {
-        MapRecord<String, String, String> record = sampleRecord("res-001", "outbox-4", "4-0");
+    @DisplayName("Should propagate exception and not ACK when execution fails")
+    void onMessage_Failure_ThrowsAndNoAck() throws Exception {
+        ConsumerRecord<String, String> record = sampleRecord("res-001", "outbox-4", 4L);
 
         when(consumerIdempotencyService.executeIdempotently(
                 eq("TICKET_EMAIL"), eq("outbox-4"), eq(Duration.ofMinutes(2)), eq(Duration.ofDays(7)), any()))
                 .thenThrow(new RuntimeException("Mail error"));
 
-        ticketEmailConsumer.onMessage(record);
+        assertThrows(RuntimeException.class,
+                () -> ticketEmailConsumer.onMessage(record, acknowledgment));
 
-        verify(streamOperations, never()).acknowledge(anyString(), anyString(), any(RecordId.class));
+        verifyNoInteractions(acknowledgment);
     }
 
-    private MapRecord<String, String, String> sampleRecord(String reservationId, String outboxId, String recordId) {
+    private ConsumerRecord<String, String> sampleRecord(String reservationId, String outboxId, long offset) throws Exception {
         Map<String, String> payload = TicketEmailMessage.toBatchMap(
                 reservationId,
                 "RES-CODE",
@@ -133,6 +130,11 @@ class TicketEmailConsumerTest {
         if (outboxId != null) {
             payload.put("_outboxId", outboxId);
         }
-        return MapRecord.create(RedisStreamConfig.STREAM_KEY, payload).withId(RecordId.of(recordId));
+        return new ConsumerRecord<>(
+                KafkaTopicConfig.TICKET_EMAIL_TOPIC,
+                0,
+                offset,
+                reservationId,
+                objectMapper.writeValueAsString(payload));
     }
 }

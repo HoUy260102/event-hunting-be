@@ -1,24 +1,28 @@
 package com.example.event.job;
 
+import com.example.event.config.KafkaTopicConfig;
 import com.example.event.constant.OutboxStatus;
 import com.example.event.entity.OutboxMessage;
 import com.example.event.repository.OutboxMessageRepository;
-import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import net.javacrumbs.shedlock.spring.annotation.SchedulerLock;
+import org.apache.kafka.clients.producer.ProducerRecord;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Pageable;
-import org.springframework.data.redis.connection.stream.RecordId;
-import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.kafka.core.KafkaTemplate;
+import org.springframework.kafka.support.SendResult;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.nio.charset.StandardCharsets;
 import java.time.LocalDateTime;
 import java.util.List;
-import java.util.Map;
+import java.util.concurrent.TimeUnit;
 
 @Slf4j
 @Component
@@ -26,17 +30,17 @@ import java.util.Map;
 public class OutboxRelayJob {
 
     private final OutboxMessageRepository outboxMessageRepository;
-    private final StringRedisTemplate stringRedisTemplate;
+    private final KafkaTemplate<String, String> kafkaTemplate;
     private final ObjectMapper objectMapper;
 
     private static final int BATCH_SIZE = 100;
     private static final int CLEANUP_CHUNK_SIZE = 500;
     private static final long CLEANUP_SLEEP_MS = 50L;
+    private static final long KAFKA_SEND_TIMEOUT_SECONDS = 5L;
 
     /**
-     * Định kỳ quét các message PENDING và đẩy vào Redis Stream.
-     * ShedLock đảm bảo trong cụm nhiều instance chỉ có 1 worker quét tại một thời
-     * điểm.
+     * Định kỳ quét các message PENDING và đẩy vào Kafka topic tương ứng.
+     * ShedLock đảm bảo trong cụm nhiều instance chỉ có 1 worker quét tại một thời điểm.
      */
     @Scheduled(fixedDelay = 150)
     @SchedulerLock(name = "outboxRelayJob", lockAtMostFor = "PT30S", lockAtLeastFor = "PT0S")
@@ -58,40 +62,60 @@ public class OutboxRelayJob {
 
     private void relaySingleMessage(OutboxMessage msg) {
         try {
-            // Deserialize JSON Map<String, String> để push vào Redis Stream
-            Map<String, String> streamFields = objectMapper.readValue(
-                    msg.getPayload(),
-                    new TypeReference<Map<String, String>>() {
-                    });
-            streamFields.putIfAbsent("_outboxId", msg.getId());
+            JsonNode payloadNode = objectMapper.readTree(msg.getPayload());
+            if (payloadNode instanceof ObjectNode objectNode && !objectNode.has("_outboxId")) {
+                objectNode.put("_outboxId", msg.getId());
+            }
+            String payloadJson = objectMapper.writeValueAsString(payloadNode);
 
-            RecordId recordId = stringRedisTemplate.opsForStream()
-                    .add(msg.getDestination(), streamFields);
+            ProducerRecord<String, String> record = new ProducerRecord<>(
+                    msg.getDestination(),
+                    msg.getAggregateId(),
+                    payloadJson);
+            record.headers().add(
+                    KafkaTopicConfig.HEADER_OUTBOX_ID,
+                    msg.getId().getBytes(StandardCharsets.UTF_8));
+
+            // Chờ broker xác nhận ghi nhận xong mới đánh dấu COMPLETED
+            SendResult<String, String> sendResult = kafkaTemplate.send(record)
+                    .get(KAFKA_SEND_TIMEOUT_SECONDS, TimeUnit.SECONDS);
 
             msg.setStatus(OutboxStatus.COMPLETED);
             msg.setProcessedAt(LocalDateTime.now());
             msg.setLastError(null);
             outboxMessageRepository.save(msg);
 
-            log.info("[OUTBOX-RELAY] Đã chuyển message id={} aggregate={}:{} sang Redis Stream {} (recordId={})",
-                    msg.getId(), msg.getAggregateType(), msg.getAggregateId(), msg.getDestination(), recordId);
+            log.info("[OUTBOX-RELAY] Đã gửi message id={} aggregate={}:{} sang Kafka topic={} partition={} offset={}",
+                    msg.getId(),
+                    msg.getAggregateType(),
+                    msg.getAggregateId(),
+                    msg.getDestination(),
+                    sendResult.getRecordMetadata().partition(),
+                    sendResult.getRecordMetadata().offset());
 
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            handleRelayFailure(msg, e);
         } catch (Exception e) {
-            int retries = msg.getRetryCount() + 1;
-            msg.setRetryCount(retries);
-            msg.setLastError(e.getMessage() != null ? e.getMessage() : e.toString());
-
-            if (retries >= msg.getMaxRetries()) {
-                msg.setStatus(OutboxStatus.FAILED);
-                log.error("[OUTBOX-RELAY] Message id={} vượt quá số lần retry ({}/{}), đánh dấu FAILED: {}",
-                        msg.getId(), retries, msg.getMaxRetries(), e.getMessage());
-            } else {
-                log.warn("[OUTBOX-RELAY] Lỗi chuyển message id={} (lần thử {}/{}): {}",
-                        msg.getId(), retries, msg.getMaxRetries(), e.getMessage());
-            }
-
-            outboxMessageRepository.save(msg);
+            handleRelayFailure(msg, e);
         }
+    }
+
+    private void handleRelayFailure(OutboxMessage msg, Exception e) {
+        int retries = msg.getRetryCount() + 1;
+        msg.setRetryCount(retries);
+        msg.setLastError(e.getMessage() != null ? e.getMessage() : e.toString());
+
+        if (retries >= msg.getMaxRetries()) {
+            msg.setStatus(OutboxStatus.FAILED);
+            log.error("[OUTBOX-RELAY] Message id={} vượt quá số lần retry ({}/{}), đánh dấu FAILED: {}",
+                    msg.getId(), retries, msg.getMaxRetries(), e.getMessage());
+        } else {
+            log.warn("[OUTBOX-RELAY] Lỗi chuyển message id={} (lần thử {}/{}): {}",
+                    msg.getId(), retries, msg.getMaxRetries(), e.getMessage());
+        }
+
+        outboxMessageRepository.save(msg);
     }
 
     /**

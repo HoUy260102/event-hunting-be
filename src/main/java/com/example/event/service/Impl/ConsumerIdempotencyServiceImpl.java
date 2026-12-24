@@ -31,8 +31,6 @@ public class ConsumerIdempotencyServiceImpl implements ConsumerIdempotencyServic
             Duration retentionTtl,
             Runnable action) {
 
-        validateInputs(consumerGroup, idempotencyKey, lockTimeout, retentionTtl, action);
-
         long lockSeconds = Math.max(1L, lockTimeout.toSeconds());
         long ttlSeconds = Math.max(1L, retentionTtl.toSeconds());
 
@@ -60,6 +58,17 @@ public class ConsumerIdempotencyServiceImpl implements ConsumerIdempotencyServic
         }
 
         return IdempotencyExecutionResult.EXECUTED;
+    }
+
+    @Override
+    public boolean tryMarkCompletedInTransaction(
+            String consumerGroup,
+            String idempotencyKey,
+            Duration retentionTtl) {
+        long ttlSeconds = Math.max(1L, retentionTtl.toSeconds());
+        String id = UlidCreator.getUlid().toString();
+        return consumerIdempotencyRepository.insertIgnoreCompleted(
+                id, consumerGroup, idempotencyKey, ttlSeconds) > 0;
     }
 
     private AcquireResult tryAcquire(
@@ -104,29 +113,6 @@ public class ConsumerIdempotencyServiceImpl implements ConsumerIdempotencyServic
         } catch (Exception ex) {
             log.error("[IDEMPOTENCY] Lỗi giải phóng lock cho group={}, key={}, lockToken={}: {}",
                     consumerGroup, idempotencyKey, lockToken, ex.getMessage(), ex);
-        }
-    }
-
-    private void validateInputs(
-            String consumerGroup,
-            String idempotencyKey,
-            Duration lockTimeout,
-            Duration retentionTtl,
-            Runnable action) {
-        if (consumerGroup == null || consumerGroup.isBlank()) {
-            throw new IllegalArgumentException("consumerGroup must not be blank");
-        }
-        if (idempotencyKey == null || idempotencyKey.isBlank()) {
-            throw new IllegalArgumentException("idempotencyKey must not be blank");
-        }
-        if (lockTimeout == null || lockTimeout.isZero() || lockTimeout.isNegative()) {
-            throw new IllegalArgumentException("lockTimeout must be positive");
-        }
-        if (retentionTtl == null || retentionTtl.isZero() || retentionTtl.isNegative()) {
-            throw new IllegalArgumentException("retentionTtl must be positive");
-        }
-        if (action == null) {
-            throw new IllegalArgumentException("action must not be null");
         }
     }
 

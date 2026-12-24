@@ -529,10 +529,10 @@ public class ShowServiceImpl implements ShowService {
         event.setStartTime(startTime);
         event.setEndTime(endTime);
         event.setMinPrice(minPrice);
-        eventRepository.save(event);
+        Event savedEvent = eventRepository.saveAndFlush(event);
 
-        if (event.getStatus() == EventStatus.PUBLISHED) {
-            eventQdrantProducer.syncEvent(event.getId(), "UPSERT");
+        if (savedEvent.getStatus() == EventStatus.PUBLISHED) {
+            eventQdrantProducer.syncEvent(savedEvent, "UPSERT");
         }
     }
 

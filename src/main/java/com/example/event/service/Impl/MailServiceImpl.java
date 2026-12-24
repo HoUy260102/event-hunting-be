@@ -89,7 +89,12 @@ public class MailServiceImpl implements MailService {
     }
 
     @Override
-    public void sendForgotPasswordOtp(String email, String otp) {
+    public void sendForgotPasswordOtp(String email, String otp, String resetToken) {
+        String sessionRef = formatResetReference(resetToken);
+        String sessionRefHtml = sessionRef != null
+                ? "<p style=\"margin: 6px 0 0 0; font-size: 12.5px; color: #64748b;\">Mã phiên yêu cầu: <strong style=\"color: #0f172a; font-family: 'Courier New', Courier, monospace;\">" + sessionRef + "</strong></p>"
+                : "";
+
         String htmlContent = "<div style=\"background-color: #f8fafc; padding: 40px 15px; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;\">" +
                 "  <div style=\"max-width: 540px; margin: 0 auto; background-color: #ffffff; border-radius: 18px; overflow: hidden; box-shadow: 0 10px 25px rgba(0,0,0,0.06); border: 1px solid #e2e8f0;\">" +
                 "    <!-- Header Banner -->" +
@@ -107,6 +112,7 @@ public class MailServiceImpl implements MailService {
                 "          <span style=\"font-size: 34px; font-weight: 800; letter-spacing: 8px; color: #059669; font-family: 'Courier New', Courier, monospace;\">" + otp + "</span>" +
                 "        </div>" +
                 "        <p style=\"margin: 10px 0 0 0; font-size: 13px; color: #64748b;\">Mã có hiệu lực trong vòng <strong style=\"color: #ef4444;\">5 phút</strong>.</p>" +
+                sessionRefHtml +
                 "      </div>" +
                 "      <!-- Security Notice -->" +
                 "      <div style=\"background-color: #f8fafc; border-left: 4px solid #10b981; border-radius: 6px; padding: 12px 16px; margin: 24px 0;\">" +
@@ -121,5 +127,14 @@ public class MailServiceImpl implements MailService {
                 "  </div>" +
                 "</div>";
         sendMail(new String[]{email}, "Mã xác thực đặt lại mật khẩu - Event Hunting", htmlContent, null);
+    }
+
+    private String formatResetReference(String resetToken) {
+        if (resetToken == null || resetToken.isBlank()) {
+            return null;
+        }
+        String clean = resetToken.replace("-", "").trim();
+        int len = Math.min(8, clean.length());
+        return "#" + clean.substring(0, len).toUpperCase();
     }
 }
