@@ -11,7 +11,6 @@ import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Sort;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
-import org.springframework.transaction.annotation.Transactional;
 
 import java.time.LocalDateTime;
 import java.util.List;
@@ -25,9 +24,8 @@ public class ReservationCleanupJob {
     private final ReservationRepository reservationRepository;
     private final ReservationService reservationService;
 
-    @Scheduled(fixedRate = 60000)
+    @Scheduled(fixedDelay = 60000)
     @SchedulerLock(name = "reservationCleanupJob", lockAtMostFor = "PT5M", lockAtLeastFor = "PT30S")
-    @Transactional
     public void cleanupExpiredReservations() {
         LocalDateTime now = LocalDateTime.now();
         List<Reservation> reservations = reservationRepository.findAllByStatusInAndExpiresAtBefore(
