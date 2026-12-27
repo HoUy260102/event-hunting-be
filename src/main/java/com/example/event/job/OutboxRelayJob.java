@@ -38,7 +38,7 @@ public class OutboxRelayJob {
      * ShedLock đảm bảo trong cụm nhiều instance chỉ có 1 worker quét tại một thời
      * điểm.
      */
-    @Scheduled(fixedDelay = 150)
+    @Scheduled(fixedDelay = 3000)
     @SchedulerLock(name = "outboxRelayJob", lockAtMostFor = "PT30S", lockAtLeastFor = "PT0S")
     public void processOutboxMessages() {
         List<OutboxMessage> pendingMessages = outboxMessageRepository.findPendingMessages(
