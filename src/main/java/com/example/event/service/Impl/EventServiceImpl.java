@@ -236,6 +236,14 @@ public class EventServiceImpl implements EventService {
             }
         }
 
+        long currentVersion = event.getVersion() != null ? event.getVersion() : 0L;
+        int updated = eventRepository.claimVersion(event.getId(), currentVersion);
+        if (updated == 0) {
+            log.warn("[EVENT] Xung đột phiên bản khi cập nhật trạng thái sự kiện: eventId={}, expectedVersion={}",
+                    id, currentVersion);
+            throw new AppException(ErrorCode.CONCURRENT_UPDATE);
+        }
+        event.setVersion(currentVersion + 1L);
         event.setStatus(newStatus);
         event.setUpdatedAt(LocalDateTime.now());
         event.setUpdatedBy(updatorId);
@@ -251,6 +259,7 @@ public class EventServiceImpl implements EventService {
     }
 
     @Override
+    @Transactional
     public void approveEvent(String id) {
         String updatorId = securityUtils.getCurrentUserId();
         Event event = Optional.ofNullable(eventRepository.findEventById(id))
@@ -262,6 +271,14 @@ public class EventServiceImpl implements EventService {
             throw new AppException(ErrorCode.EVENT_NOT_PENDING);
         }
 
+        long currentVersion = event.getVersion() != null ? event.getVersion() : 0L;
+        int updated = eventRepository.claimVersion(event.getId(), currentVersion);
+        if (updated == 0) {
+            log.warn("[EVENT] Xung đột phiên bản khi phê duyệt sự kiện: eventId={}, expectedVersion={}",
+                    id, currentVersion);
+            throw new AppException(ErrorCode.CONCURRENT_UPDATE);
+        }
+        event.setVersion(currentVersion + 1L);
         event.setStatus(EventStatus.APPROVED);
         event.setRejectionReason(null);
         event.setReviewedAt(LocalDateTime.now());
@@ -271,6 +288,7 @@ public class EventServiceImpl implements EventService {
     }
 
     @Override
+    @Transactional
     public void rejectEvent(String eventId, RejectEventReq request) {
         String updatorId = securityUtils.getCurrentUserId();
         Event event = Optional.ofNullable(eventRepository.findEventById(eventId))
@@ -281,6 +299,14 @@ public class EventServiceImpl implements EventService {
             throw new AppException(ErrorCode.EVENT_NOT_PENDING);
         }
 
+        long currentVersion = event.getVersion() != null ? event.getVersion() : 0L;
+        int updated = eventRepository.claimVersion(event.getId(), currentVersion);
+        if (updated == 0) {
+            log.warn("[EVENT] Xung đột phiên bản khi từ chối sự kiện: eventId={}, expectedVersion={}",
+                    eventId, currentVersion);
+            throw new AppException(ErrorCode.CONCURRENT_UPDATE);
+        }
+        event.setVersion(currentVersion + 1L);
         event.setStatus(EventStatus.REJECTED);
         event.setRejectionReason(request.getRejectionReason());
         event.setReviewedAt(LocalDateTime.now());
@@ -302,6 +328,14 @@ public class EventServiceImpl implements EventService {
             throw new AppException(ErrorCode.INVALID_STATUS_TRANSITION);
         }
 
+        long currentVersion = event.getVersion() != null ? event.getVersion() : 0L;
+        int updated = eventRepository.claimVersion(event.getId(), currentVersion);
+        if (updated == 0) {
+            log.warn("[EVENT] Xung đột phiên bản khi gửi duyệt sự kiện: eventId={}, expectedVersion={}",
+                    id, currentVersion);
+            throw new AppException(ErrorCode.CONCURRENT_UPDATE);
+        }
+        event.setVersion(currentVersion + 1L);
         event.setStatus(EventStatus.PENDING);
         event.setUpdatedAt(LocalDateTime.now());
         event.setUpdatedBy(updatorId);
@@ -321,10 +355,11 @@ public class EventServiceImpl implements EventService {
             throw new AppException(ErrorCode.EVENT_NOT_FOUND);
         }
 
-        if (updateEventReq.getVersion() != null && !updateEventReq.getVersion().equals(event.getVersion())) {
+        long currentVersion = event.getVersion() != null ? event.getVersion() : 0L;
+        if (updateEventReq.getVersion() != null && !Objects.equals(updateEventReq.getVersion(), currentVersion)) {
             log.warn(
                     "[EVENT] Xung đột phiên bản khi cập nhật sự kiện: eventId={}, expectedVersion={}, actualVersion={}",
-                    id, updateEventReq.getVersion(), event.getVersion());
+                    id, updateEventReq.getVersion(), currentVersion);
             throw new AppException(ErrorCode.CONCURRENT_UPDATE);
         }
 
@@ -411,6 +446,20 @@ public class EventServiceImpl implements EventService {
         newFileIds.add(updateEventReq.getOrganizerLogoId());
         List<String> fileIdsForUpdate = extractIdsToUpdate(oldFileIds, newFileIds);
         List<String> fileIdsForDelete = extractIdsToDelete(oldFileIds, newFileIds);
+
+        if (!hasEventInfoChanged(event, updateEventReq, fileIdsForUpdate, fileIdsForDelete)) {
+            log.info("[EVENT] Không có thay đổi nào khi cập nhật sự kiện: eventId={}, version={}", id, currentVersion);
+            return eventMapper.toDTO(event);
+        }
+
+        long expectedVersion = updateEventReq.getVersion() != null ? updateEventReq.getVersion() : currentVersion;
+        int updated = eventRepository.claimVersion(event.getId(), expectedVersion);
+        if (updated == 0) {
+            log.warn("[EVENT] Xung đột phiên bản khi cập nhật sự kiện: eventId={}, expectedVersion={}, actualVersion={}",
+                    id, expectedVersion, currentVersion);
+            throw new AppException(ErrorCode.CONCURRENT_UPDATE);
+        }
+        event.setVersion(expectedVersion + 1L);
 
         if (fileIdsForUpdate.size() > 0)
             fileRepository.activateFiles(fileIdsForUpdate, id);
@@ -902,6 +951,14 @@ public class EventServiceImpl implements EventService {
         String userId = securityUtils.getCurrentUserId();
         log.info("[EVENT] Xóa mềm sự kiện: id={}, name={}, userId={}", id, event.getName(), userId);
 
+        long currentVersion = event.getVersion() != null ? event.getVersion() : 0L;
+        int updated = eventRepository.claimVersion(event.getId(), currentVersion);
+        if (updated == 0) {
+            log.warn("[EVENT] Xung đột phiên bản khi xóa mềm sự kiện: eventId={}, expectedVersion={}",
+                    id, currentVersion);
+            throw new AppException(ErrorCode.CONCURRENT_UPDATE);
+        }
+        event.setVersion(currentVersion + 1L);
         event.setDeletedAt(LocalDateTime.now());
         event.setDeletedBy(userId);
         eventRepository.save(event);
@@ -922,10 +979,45 @@ public class EventServiceImpl implements EventService {
         String userId = securityUtils.getCurrentUserId();
         log.info("[EVENT] Khôi phục sự kiện: id={}, name={}, userId={}", id, event.getName(), userId);
 
+        long currentVersion = event.getVersion() != null ? event.getVersion() : 0L;
+        int updated = eventRepository.claimVersion(event.getId(), currentVersion);
+        if (updated == 0) {
+            log.warn("[EVENT] Xung đột phiên bản khi khôi phục sự kiện: eventId={}, expectedVersion={}",
+                    id, currentVersion);
+            throw new AppException(ErrorCode.CONCURRENT_UPDATE);
+        }
+        event.setVersion(currentVersion + 1L);
         event.setDeletedAt(null);
         event.setDeletedBy(null);
         event.setUpdatedAt(LocalDateTime.now());
         event.setUpdatedBy(userId);
         eventRepository.save(event);
+    }
+
+    private boolean hasEventInfoChanged(Event event, UpdateEventReq req,
+            List<String> fileIdsForUpdate, List<String> fileIdsForDelete) {
+        if (!fileIdsForUpdate.isEmpty() || !fileIdsForDelete.isEmpty()) {
+            return true;
+        }
+        String currentProvinceId = event.getProvince() != null ? event.getProvince().getId() : null;
+        String currentCategoryId = event.getCategory() != null ? event.getCategory().getId() : null;
+        String currentUserId = event.getUser() != null ? event.getUser().getId() : null;
+        String currentBannerId = event.getBanner() != null ? event.getBanner().getId() : null;
+        String currentPosterId = event.getPoster() != null ? event.getPoster().getId() : null;
+        String currentOrganizerLogoId = event.getOrganizerLogo() != null ? event.getOrganizerLogo().getId() : null;
+
+        return !Objects.equals(event.getName(), req.getName())
+                || !Objects.equals(event.getDescriptionHtml(), req.getDescriptionHtml())
+                || !Objects.equals(event.getDescriptionText(), req.getDescriptionText())
+                || !Objects.equals(event.getLocation(), req.getLocation())
+                || !Objects.equals(event.getAddress(), req.getAddress())
+                || !Objects.equals(currentProvinceId, req.getProvinceId())
+                || !Objects.equals(currentCategoryId, req.getCategoryId())
+                || !Objects.equals(currentUserId, req.getUserId())
+                || !Objects.equals(currentBannerId, req.getBannerId())
+                || !Objects.equals(currentPosterId, req.getPosterId())
+                || !Objects.equals(currentOrganizerLogoId, req.getOrganizerLogoId())
+                || !Objects.equals(event.getOrganizerName(), req.getOrganizerName())
+                || !Objects.equals(event.getOrganizerInfo(), req.getOrganizerInfo());
     }
 }

@@ -104,6 +104,14 @@ public interface TicketTierRepository extends JpaRepository<TicketTier, String> 
                                   @Param("updatorId") String updatorId);
 
     TicketTier findTicketTierById(String id);
+
+    @Modifying
+    @Query("""
+            UPDATE TicketTier tt
+            SET tt.version = COALESCE(tt.version, 0) + 1
+            WHERE tt.id = :id AND COALESCE(tt.version, 0) = :expectedVersion
+            """)
+    int claimVersion(@Param("id") String id, @Param("expectedVersion") Long expectedVersion);
     List<TicketTier> findTicketTiersByTicketType_IdAndDeletedAtIsNull(String ticketTypeId);
     List<TicketTier> findTicketTiersByTicketType_IdInAndDeletedAtIsNull(List<String> typeIds);
 }

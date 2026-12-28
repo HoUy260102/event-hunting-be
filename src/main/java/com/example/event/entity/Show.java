@@ -24,8 +24,8 @@ public class Show {
     @Id
     @UlidID
     private String id;
-    @Version
-    private Long version;
+    @Column(nullable = false)
+    private Long version = 0L;
     private Integer minOrder;
     private Integer maxOrder;
     private LocalDateTime startTime;

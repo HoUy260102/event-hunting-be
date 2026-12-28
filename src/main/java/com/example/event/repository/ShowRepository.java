@@ -24,6 +24,14 @@ public interface ShowRepository extends JpaRepository<Show, String> {
 
   Show findShowById(String id);
 
+  @Modifying
+  @Query("""
+          UPDATE Show s
+          SET s.version = COALESCE(s.version, 0) + 1
+          WHERE s.id = :id AND COALESCE(s.version, 0) = :expectedVersion
+          """)
+  int claimVersion(@Param("id") String id, @Param("expectedVersion") Long expectedVersion);
+
   @Query("SELECT s FROM Show s WHERE s.deletedAt IS NULL AND s.status IN :statuses AND s.endTime > :now")
   List<Show> findActiveShowsForReconciliation(
           @Param("statuses") List<ShowStatus> statuses,

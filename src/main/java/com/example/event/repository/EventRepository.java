@@ -3,6 +3,7 @@ package com.example.event.repository;
 import com.example.event.entity.Event;
 import com.example.event.projection.TopEventProjection;
 import org.springframework.data.jpa.repository.JpaSpecificationExecutor;
+import org.springframework.data.jpa.repository.Modifying;
 import org.springframework.data.repository.query.Param;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.Query;
@@ -15,6 +16,14 @@ public interface EventRepository extends JpaRepository<Event, String>, JpaSpecif
 
     @Query("SELECT e.version FROM Event e WHERE e.id = :id")
     Long findVersionById(@Param("id") String id);
+
+    @Modifying
+    @Query("""
+            UPDATE Event e
+            SET e.version = COALESCE(e.version, 0) + 1
+            WHERE e.id = :id AND COALESCE(e.version, 0) = :expectedVersion
+            """)
+    int claimVersion(@Param("id") String id, @Param("expectedVersion") Long expectedVersion);
 
     @Query("SELECT e FROM Event e " +
             "LEFT JOIN FETCH e.poster " +

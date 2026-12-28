@@ -64,10 +64,6 @@ public class Reservation {
     @JoinColumn(name = "voucher_id")
     private Voucher voucher;
 
-    @Version
-    @Column(nullable = false, columnDefinition = "bigint default 0")
-    private Long version;
-
     private LocalDateTime createdAt;
     private String createdBy;
     private LocalDateTime updatedAt;

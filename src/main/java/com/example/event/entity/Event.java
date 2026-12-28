@@ -24,8 +24,8 @@ public class Event {
     private String id;
     @Column(name = "sequence_id", insertable = false, updatable = false)
     private Long sequenceId;
-    @Version
-    private Long version;
+    @Column(nullable = false)
+    private Long version = 0L;
     private String name;
     @Column(columnDefinition = "TEXT")
     private String descriptionHtml;

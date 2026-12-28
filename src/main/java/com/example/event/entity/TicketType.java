@@ -23,8 +23,8 @@ public class TicketType {
     @Id
     @UlidID
     private String id;
-    @Version
-    private Long version;
+    @Column(nullable = false)
+    private Long version = 0L;
     private String name;
     private Integer totalQuantity;
     private Integer reservedQuantity = 0;

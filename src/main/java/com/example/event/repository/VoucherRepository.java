@@ -51,6 +51,14 @@ public interface VoucherRepository extends JpaRepository<Voucher, String>, JpaSp
     @Modifying
     @Query("""
                 UPDATE Voucher v
+                SET v.version = COALESCE(v.version, 0) + 1
+                WHERE v.id = :voucherId AND COALESCE(v.version, 0) = :expectedVersion
+            """)
+    int claimVersion(@Param("voucherId") String voucherId, @Param("expectedVersion") Long expectedVersion);
+
+    @Modifying
+    @Query("""
+                UPDATE Voucher v
                 SET v.reservedQuantity = v.reservedQuantity - 1
                 WHERE v.id = :voucherId
                 AND v.reservedQuantity > 0

@@ -99,6 +99,7 @@ class VoucherServiceImplTest {
                     .name(v.getName())
                     .discountValue(v.getDiscountValue())
                     .status(v.getStatus())
+                    .version(v.getVersion())
                     .build();
         });
     }
@@ -286,6 +287,7 @@ class VoucherServiceImplTest {
 
             when(voucherRepository.findVoucherById("voucher-123")).thenReturn(sampleVoucher);
             when(voucherRepository.existsByCodeAndIdNot(eq("SUMMER2026NEW"), eq("voucher-123"))).thenReturn(false);
+            when(voucherRepository.claimVersion("voucher-123", 1L)).thenReturn(1);
 
             // When
             VoucherDTO updated = voucherService.updateVoucher("voucher-123", req);
@@ -293,7 +295,61 @@ class VoucherServiceImplTest {
             // Then
             assertNotNull(updated);
             assertEquals("SUMMER2026NEW", updated.getCode());
+            assertEquals(2L, updated.getVersion());
+            verify(voucherRepository).claimVersion("voucher-123", 1L);
             verify(voucherRepository).save(sampleVoucher);
+        }
+
+        @Test
+        @DisplayName("Cập nhật voucher không đổi dữ liệu -> giữ nguyên version, không gọi claimVersion")
+        void updateVoucher_NoChanges_DoesNotBumpVersion() {
+            UpdateVoucherReq req = new UpdateVoucherReq();
+            req.setVersion(1L);
+            req.setName(sampleVoucher.getName());
+            req.setCode(sampleVoucher.getCode());
+            req.setQuantity(sampleVoucher.getQuantity());
+            req.setStartTime(sampleVoucher.getStartTime());
+            req.setEndTime(sampleVoucher.getEndTime());
+            req.setStatus(sampleVoucher.getStatus());
+            req.setDiscountType(sampleVoucher.getDiscountType());
+            req.setDiscountValue(sampleVoucher.getDiscountValue());
+            req.setMinOrderValue(sampleVoucher.getMinOrderValue());
+            req.setMaxDiscountValue(sampleVoucher.getMaxDiscountValue());
+
+            when(voucherRepository.findVoucherById("voucher-123")).thenReturn(sampleVoucher);
+            when(voucherRepository.existsByCodeAndIdNot(eq("SUMMER2026"), eq("voucher-123"))).thenReturn(false);
+
+            VoucherDTO updated = voucherService.updateVoucher("voucher-123", req);
+
+            assertEquals(1L, updated.getVersion());
+            verify(voucherRepository, never()).claimVersion(anyString(), anyLong());
+            verify(voucherRepository, never()).save(any());
+        }
+
+        @Test
+        @DisplayName("CAS trả về 0 khi cập nhật voucher -> ném CONCURRENT_UPDATE")
+        void updateVoucher_CasLostRace_ThrowsConcurrentUpdate() {
+            UpdateVoucherReq req = new UpdateVoucherReq();
+            req.setVersion(1L);
+            req.setName("Tên mới");
+            req.setCode("SUMMER2026");
+            req.setQuantity(100);
+            req.setStartTime(sampleVoucher.getStartTime());
+            req.setEndTime(sampleVoucher.getEndTime());
+            req.setStatus(VoucherStatus.ACTIVE);
+            req.setDiscountType(DiscountType.PERCENT);
+            req.setDiscountValue(20L);
+            req.setMinOrderValue(200000L);
+            req.setMaxDiscountValue(50000L);
+
+            when(voucherRepository.findVoucherById("voucher-123")).thenReturn(sampleVoucher);
+            when(voucherRepository.existsByCodeAndIdNot(eq("SUMMER2026"), eq("voucher-123"))).thenReturn(false);
+            when(voucherRepository.claimVersion("voucher-123", 1L)).thenReturn(0);
+
+            AppException ex = assertThrows(AppException.class, () -> voucherService.updateVoucher("voucher-123", req));
+
+            assertEquals(ErrorCode.CONCURRENT_UPDATE, ex.getErrorCode());
+            verify(voucherRepository, never()).save(any());
         }
 
         @Test
@@ -566,6 +622,7 @@ class VoucherServiceImplTest {
             // Given
             when(voucherRepository.findVoucherById("voucher-123")).thenReturn(sampleVoucher);
             when(reservationRepository.existsByVoucherIdAndDeletedAtIsNull("voucher-123")).thenReturn(false);
+            when(voucherRepository.claimVersion("voucher-123", 1L)).thenReturn(1);
 
             // When
             voucherService.deleteVoucher("voucher-123");
@@ -573,6 +630,8 @@ class VoucherServiceImplTest {
             // Then
             assertNotNull(sampleVoucher.getDeletedAt());
             assertTrue(sampleVoucher.getCode().contains("-deleted-"));
+            assertEquals(2L, sampleVoucher.getVersion());
+            verify(voucherRepository).claimVersion("voucher-123", 1L);
             verify(voucherRepository).save(sampleVoucher);
         }
 
@@ -611,6 +670,7 @@ class VoucherServiceImplTest {
             when(voucherRepository.findVoucherById("voucher-123")).thenReturn(sampleVoucher);
             when(voucherRepository.existsByNameAndIdNot(anyString(), anyString())).thenReturn(false);
             when(voucherRepository.existsByCodeAndIdNot(anyString(), anyString())).thenReturn(false);
+            when(voucherRepository.claimVersion("voucher-123", 1L)).thenReturn(1);
 
             // When
             voucherService.restoreVoucher("voucher-123");
@@ -619,6 +679,8 @@ class VoucherServiceImplTest {
             assertNull(sampleVoucher.getDeletedAt());
             assertEquals("Khuyến mãi hè", sampleVoucher.getName());
             assertEquals("SUMMER2026", sampleVoucher.getCode());
+            assertEquals(2L, sampleVoucher.getVersion());
+            verify(voucherRepository).claimVersion("voucher-123", 1L);
             verify(voucherRepository).save(sampleVoucher);
         }
 

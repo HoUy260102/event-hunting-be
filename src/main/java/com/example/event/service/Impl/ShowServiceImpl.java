@@ -156,10 +156,11 @@ public class ShowServiceImpl implements ShowService {
         Show show = Optional.ofNullable(showRepository.findShowById(showId))
                 .orElseThrow(() -> new AppException(ErrorCode.SHOW_NOT_FOUND));
 
-        if (showReq.getVersion() != null && !showReq.getVersion().equals(show.getVersion())) {
+        long currentVersion = show.getVersion() != null ? show.getVersion() : 0L;
+        if (showReq.getVersion() != null && !Objects.equals(showReq.getVersion(), currentVersion)) {
             log.warn(
                     "[SHOW] Xung đột phiên bản khi cập nhật suất diễn: showId={}, expectedVersion={}, actualVersion={}",
-                    showId, showReq.getVersion(), show.getVersion());
+                    showId, showReq.getVersion(), currentVersion);
             throw new AppException(ErrorCode.CONCURRENT_UPDATE);
         }
 
@@ -194,20 +195,29 @@ public class ShowServiceImpl implements ShowService {
             throw new AppException(ErrorCode.SEATMAP_TYPE_UPDATE_FORBIDDEN);
         }
 
-        // Update show fields
-        show.setMinOrder(showReq.getMinOrder());
-        show.setMaxOrder(showReq.getMaxOrder());
-        show.setStartTime(showReq.getStartTime());
-        show.setEndTime(showReq.getEndTime());
-        show.setSeatMapType(showReq.getSeatMapType());
-        show.setSeatMapSvg(showReq.getSeatMapSvg());
-        if (showReq.getStatus() != null) {
-            show.setStatus(showReq.getStatus());
+        Show savedShow = show;
+        if (hasShowChanged(show, showReq)) {
+            long expectedVersion = showReq.getVersion() != null ? showReq.getVersion() : currentVersion;
+            int updated = showRepository.claimVersion(show.getId(), expectedVersion);
+            if (updated == 0) {
+                log.warn("[SHOW] Xung đột phiên bản khi cập nhật suất diễn: showId={}, expectedVersion={}, actualVersion={}",
+                        showId, expectedVersion, currentVersion);
+                throw new AppException(ErrorCode.CONCURRENT_UPDATE);
+            }
+            show.setVersion(expectedVersion + 1L);
+            show.setMinOrder(showReq.getMinOrder());
+            show.setMaxOrder(showReq.getMaxOrder());
+            show.setStartTime(showReq.getStartTime());
+            show.setEndTime(showReq.getEndTime());
+            show.setSeatMapType(showReq.getSeatMapType());
+            show.setSeatMapSvg(showReq.getSeatMapSvg());
+            if (showReq.getStatus() != null) {
+                show.setStatus(showReq.getStatus());
+            }
+            show.setUpdatedAt(LocalDateTime.now());
+            show.setUpdatedBy(updatorId);
+            savedShow = showRepository.saveAndFlush(show);
         }
-        show.setUpdatedAt(LocalDateTime.now());
-        show.setUpdatedBy(updatorId);
-
-        Show savedShow = showRepository.saveAndFlush(show);
 
         List<TicketType> updatedTypes = ticketTypeService.updateTicketTypes(
                 showReq.getTicketTypes(),
@@ -250,7 +260,7 @@ public class ShowServiceImpl implements ShowService {
 
         savedShow.setTicketTypes(updatedTypes);
 
-        updateEventTime(event);
+        updateEventScheduleAndMinPrice(event);
         if (savedShow.getStatus() == ShowStatus.ACTIVE) {
             syncShowStockToRedis(savedShow);
         }
@@ -323,15 +333,25 @@ public class ShowServiceImpl implements ShowService {
             log.warn("[SHOW] Suất diễn đã bị hủy, không thể cập nhật trạng thái: showId={}", showId);
             throw new AppException(ErrorCode.SHOW_ALREADY_CANCELLED);
         }
-        if (newStatus == ShowStatus.ACTIVE) {
-            updateEventTime(show.getEvent());
-            syncShowStockToRedis(show);
+        if (oldStatus == newStatus) {
+            return;
         }
+        long currentVersion = show.getVersion() != null ? show.getVersion() : 0L;
+        int updated = showRepository.claimVersion(show.getId(), currentVersion);
+        if (updated == 0) {
+            log.warn("[SHOW] Xung đột phiên bản khi cập nhật trạng thái suất diễn: showId={}, expectedVersion={}",
+                    showId, currentVersion);
+            throw new AppException(ErrorCode.CONCURRENT_UPDATE);
+        }
+        show.setVersion(currentVersion + 1L);
         show.setStatus(newStatus);
         show.setUpdatedAt(LocalDateTime.now());
         show.setUpdatedBy(updatorId);
-        updateEventTime(show.getEvent());
-        showRepository.save(show);
+        showRepository.saveAndFlush(show);
+        if (newStatus == ShowStatus.ACTIVE) {
+            syncShowStockToRedis(show);
+        }
+        updateEventScheduleAndMinPrice(show.getEvent());
         log.info("[SHOW] Cập nhật trạng thái suất diễn thành công: showId={}, oldStatus={}, newStatus={}, updatorId={}",
                 showId, oldStatus, newStatus, updatorId);
     }
@@ -425,7 +445,7 @@ public class ShowServiceImpl implements ShowService {
         if (!seatsToSave.isEmpty())
             seatRepository.saveAll(seatsToSave);
         savedShow.setTicketTypes(createdTypes);
-        updateEventTime(event);
+        updateEventScheduleAndMinPrice(event);
         log.info("[SHOW] Tạo đơn lẻ suất diễn thành công: showId={}, eventId={}, creatorId={}",
                 savedShow.getId(), event.getId(), creatorId);
         return showMapper.toDTO(show);
@@ -498,7 +518,7 @@ public class ShowServiceImpl implements ShowService {
         showRepository.restoreShows(ids, now, restorerId);
     }
 
-    private void updateEventTime(Event event) {
+    private void updateEventScheduleAndMinPrice(Event event) {
 
         List<Show> shows = showRepository
                 .findByEvent_IdAndDeletedAtIsNull(event.getId());
@@ -526,6 +546,21 @@ public class ShowServiceImpl implements ShowService {
                 .map(tier -> tier.getPrice())
                 .min(Long::compare)
                 .orElse(event.getMinPrice());
+        boolean hasScheduleOrPriceChanged = !Objects.equals(startTime, event.getStartTime())
+                || !Objects.equals(endTime, event.getEndTime())
+                || !Objects.equals(minPrice, event.getMinPrice());
+        if (!hasScheduleOrPriceChanged) {
+            return;
+        }
+
+        long currentVersion = event.getVersion() != null ? event.getVersion() : 0L;
+        int updated = eventRepository.claimVersion(event.getId(), currentVersion);
+        if (updated == 0) {
+            log.warn("[EVENT] Xung đột phiên bản khi cập nhật thời gian sự kiện: eventId={}, expectedVersion={}",
+                    event.getId(), currentVersion);
+            throw new AppException(ErrorCode.CONCURRENT_UPDATE);
+        }
+        event.setVersion(currentVersion + 1L);
         event.setStartTime(startTime);
         event.setEndTime(endTime);
         event.setMinPrice(minPrice);
@@ -534,6 +569,17 @@ public class ShowServiceImpl implements ShowService {
         if (savedEvent.getStatus() == EventStatus.PUBLISHED) {
             eventQdrantProducer.syncEvent(savedEvent, "UPSERT");
         }
+    }
+
+    private boolean hasShowChanged(Show show, UpdateShowReq req) {
+        boolean statusChanged = req.getStatus() != null && !Objects.equals(show.getStatus(), req.getStatus());
+        return statusChanged
+                || !Objects.equals(show.getMinOrder(), req.getMinOrder())
+                || !Objects.equals(show.getMaxOrder(), req.getMaxOrder())
+                || !Objects.equals(show.getStartTime(), req.getStartTime())
+                || !Objects.equals(show.getEndTime(), req.getEndTime())
+                || !Objects.equals(show.getSeatMapType(), req.getSeatMapType())
+                || !Objects.equals(show.getSeatMapSvg(), req.getSeatMapSvg());
     }
 
     void syncShowStockToRedis(Show show) {

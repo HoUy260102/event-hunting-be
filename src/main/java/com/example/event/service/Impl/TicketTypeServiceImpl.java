@@ -66,6 +66,7 @@ public class TicketTypeServiceImpl implements TicketTypeService {
     }
 
     @Override
+    @Transactional
     public List<TicketType> updateTicketTypes(List<UpdateTicketTypeReq> ticketTypesReq, Show show, String updatorId) {
         List<TicketType> existingTypes = ticketTypeRepository.findTicketTypesByShow_IdAndDeletedAtIsNull(show.getId());
 
@@ -107,14 +108,14 @@ public class TicketTypeServiceImpl implements TicketTypeService {
             }else {
                 TicketType ticketType = Optional.ofNullable(ticketTypeRepository.findTicketTypeById(ticketTypeReq.getId()))
                         .orElseThrow(() -> new AppException(ErrorCode.TICKET_TYPE_NOT_FOUND));
-                
-                if (ticketTypeReq.getVersion() != null && !ticketTypeReq.getVersion().equals(ticketType.getVersion())) {
+
+                long currentVersion = ticketType.getVersion() != null ? ticketType.getVersion() : 0L;
+                if (ticketTypeReq.getVersion() != null && !Objects.equals(ticketTypeReq.getVersion(), currentVersion)) {
                     log.warn("[TICKET-TYPE] Xung đột phiên bản khi cập nhật loại vé: typeId={}, expectedVersion={}, actualVersion={}",
-                            ticketType.getId(), ticketTypeReq.getVersion(), ticketType.getVersion());
+                            ticketType.getId(), ticketTypeReq.getVersion(), currentVersion);
                     throw new AppException(ErrorCode.CONCURRENT_UPDATE);
                 }
-                
-                ticketType.setName(ticketTypeReq.getName());
+
                 if (ticketTypeReq.getTotalQuantity() < ticketType.getReservedQuantity()) {
                     log.warn("[TICKET-TYPE] Tổng số lượng vé nhỏ hơn số lượng đã đặt trước: typeId={}, totalQuantity={}, reservedQuantity={}",
                             ticketType.getId(), ticketTypeReq.getTotalQuantity(), ticketType.getReservedQuantity());
@@ -125,19 +126,38 @@ public class TicketTypeServiceImpl implements TicketTypeService {
                             ticketType.getId(), show.getStatus());
                     throw new AppException(ErrorCode.SEATING_TYPE_UPDATE_FORBIDDEN);
                 }
-                ticketType.setTotalQuantity(ticketTypeReq.getTotalQuantity());
-                ticketType.setStatus(ticketType.getStatus());
-                ticketType.setSeatingType(ticketTypeReq.getSeatingType());
-                ticketType.setSectionId(ticketTypeReq.getSectionId());
-                ticketType.setSeatMapSvg(ticketTypeReq.getSeatMapSvg());
-                ticketType.setShow(show);
 
-                ticketType.setUpdatedAt(LocalDateTime.now());
-                ticketType.setUpdatedBy(updatorId);
+                if (hasTicketTypeChanged(ticketType, ticketTypeReq)) {
+                    long expectedVersion = ticketTypeReq.getVersion() != null ? ticketTypeReq.getVersion() : currentVersion;
+                    int updated = ticketTypeRepository.claimVersion(ticketType.getId(), expectedVersion);
+                    if (updated == 0) {
+                        log.warn("[TICKET-TYPE] Xung đột phiên bản khi cập nhật loại vé: typeId={}, expectedVersion={}, actualVersion={}",
+                                ticketType.getId(), expectedVersion, currentVersion);
+                        throw new AppException(ErrorCode.CONCURRENT_UPDATE);
+                    }
+                    ticketType.setVersion(expectedVersion + 1L);
+                    ticketType.setName(ticketTypeReq.getName());
+                    ticketType.setTotalQuantity(ticketTypeReq.getTotalQuantity());
+                    ticketType.setSeatingType(ticketTypeReq.getSeatingType());
+                    ticketType.setSectionId(ticketTypeReq.getSectionId());
+                    ticketType.setSeatMapSvg(ticketTypeReq.getSeatMapSvg());
+                    ticketType.setShow(show);
+
+                    ticketType.setUpdatedAt(LocalDateTime.now());
+                    ticketType.setUpdatedBy(updatorId);
+                }
                 ticketTypesToSave.add(ticketType);
             }
         }
         return ticketTypesToSave;
+    }
+
+    private boolean hasTicketTypeChanged(TicketType ticketType, UpdateTicketTypeReq req) {
+        return !Objects.equals(ticketType.getName(), req.getName())
+                || !Objects.equals(ticketType.getTotalQuantity(), req.getTotalQuantity())
+                || !Objects.equals(ticketType.getSeatingType(), req.getSeatingType())
+                || !Objects.equals(ticketType.getSectionId(), req.getSectionId())
+                || !Objects.equals(ticketType.getSeatMapSvg(), req.getSeatMapSvg());
     }
 
     @Override

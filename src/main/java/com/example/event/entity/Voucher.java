@@ -79,7 +79,7 @@ public class Voucher {
     )
     private List<TicketType> ticketTypes;
 
-    @Version
+    @Column(nullable = false)
     private Long version = 0L;
 
     private LocalDateTime createdAt;

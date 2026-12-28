@@ -127,7 +127,8 @@ public class VoucherServiceImpl implements VoucherService {
         log.info("[UPDATE VOUCHER] Request: id={}, code={}, scope={}, discountType={}",
                 voucher.getId(), voucher.getCode(), voucher.getScope(), voucher.getDiscountType());
 
-        if (req.getVersion() != null && !req.getVersion().equals(voucher.getVersion())) {
+        long currentVersion = voucher.getVersion() != null ? voucher.getVersion() : 0L;
+        if (req.getVersion() != null && !Objects.equals(req.getVersion(), currentVersion)) {
             throw new AppException(ErrorCode.CONCURRENT_UPDATE);
         }
 
@@ -146,7 +147,37 @@ public class VoucherServiceImpl implements VoucherService {
             throw new AppException(ErrorCode.VOUCHER_VALIDATION_ERROR, errors);
         }
 
+        List<TicketType> tickets;
+        if (voucher.getScope() == VoucherScope.ORGANIZER) {
+            tickets = ticketTypeRepository.findAllById(req.getTicketTypeIds());
+            if (tickets.size() != req.getTicketTypeIds().size()) {
+                log.warn("[UPDATE VOUCHER] Một số loại vé không tồn tại: {}", req.getTicketTypeIds());
+                throw new AppException(ErrorCode.TICKET_TYPE_NOT_FOUND);
+            }
+        } else {
+            tickets = Collections.emptyList();
+        }
+
+        Long targetMaxDiscountValue = req.getDiscountType() == DiscountType.VALUE
+                ? null
+                : req.getMaxDiscountValue();
+
+        if (!hasVoucherChanged(voucher, req, targetMaxDiscountValue, tickets)) {
+            log.info("[UPDATE VOUCHER] Không có thay đổi nào: id={}, version={}", voucher.getId(), currentVersion);
+            return voucherMapper.toDTO(voucher);
+        }
+
+        long expectedVersion = req.getVersion() != null ? req.getVersion() : currentVersion;
+        int updated = voucherRepository.claimVersion(voucher.getId(), expectedVersion);
+        if (updated == 0) {
+            log.warn(
+                    "[UPDATE VOUCHER] Xung đột phiên bản khi cập nhật voucher: id={}, expectedVersion={}, actualVersion={}",
+                    voucher.getId(), expectedVersion, currentVersion);
+            throw new AppException(ErrorCode.CONCURRENT_UPDATE);
+        }
+
         // Update voucher
+        voucher.setVersion(expectedVersion + 1L);
         voucher.setName(req.getName().trim());
         voucher.setCode(req.getCode().trim().toUpperCase());
         voucher.setQuantity(req.getQuantity());
@@ -156,25 +187,8 @@ public class VoucherServiceImpl implements VoucherService {
         voucher.setMinOrderValue(req.getMinOrderValue());
         voucher.setDiscountType(req.getDiscountType());
         voucher.setStatus(req.getStatus());
-        if (req.getDiscountType() == DiscountType.VALUE) {
-            voucher.setMaxDiscountValue(null);
-        } else {
-            voucher.setMaxDiscountValue(req.getMaxDiscountValue());
-        }
-        // ticket
-        if (voucher.getScope() == VoucherScope.ORGANIZER) {
-
-            List<TicketType> tickets = ticketTypeRepository.findAllById(req.getTicketTypeIds());
-
-            if (tickets.size() != req.getTicketTypeIds().size()) {
-                log.warn("[UPDATE VOUCHER] Một số loại vé không tồn tại: {}", req.getTicketTypeIds());
-                throw new AppException(ErrorCode.TICKET_TYPE_NOT_FOUND);
-            }
-
-            voucher.setTicketTypes(tickets);
-        } else {
-            voucher.setTicketTypes(Collections.emptyList());
-        }
+        voucher.setMaxDiscountValue(targetMaxDiscountValue);
+        voucher.setTicketTypes(tickets);
 
         voucher.setUpdatedAt(LocalDateTime.now());
         voucher.setUpdatedBy(userId);
@@ -185,6 +199,28 @@ public class VoucherServiceImpl implements VoucherService {
                 voucher.getId(), voucher.getCode());
 
         return voucherMapper.toDTO(voucher);
+    }
+
+    private boolean hasVoucherChanged(Voucher voucher, UpdateVoucherReq req,
+            Long targetMaxDiscountValue, List<TicketType> targetTickets) {
+        Set<String> currentTicketTypeIds = voucher.getTicketTypes() == null
+                ? Collections.emptySet()
+                : voucher.getTicketTypes().stream().map(TicketType::getId).collect(Collectors.toSet());
+        Set<String> targetTicketTypeIds = targetTickets.stream()
+                .map(TicketType::getId)
+                .collect(Collectors.toSet());
+
+        return !Objects.equals(voucher.getName(), req.getName().trim())
+                || !Objects.equals(voucher.getCode(), req.getCode().trim().toUpperCase())
+                || !Objects.equals(voucher.getQuantity(), req.getQuantity())
+                || !Objects.equals(voucher.getStartTime(), req.getStartTime())
+                || !Objects.equals(voucher.getEndTime(), req.getEndTime())
+                || !Objects.equals(voucher.getDiscountValue(), req.getDiscountValue())
+                || !Objects.equals(voucher.getMinOrderValue(), req.getMinOrderValue())
+                || !Objects.equals(voucher.getDiscountType(), req.getDiscountType())
+                || !Objects.equals(voucher.getStatus(), req.getStatus())
+                || !Objects.equals(voucher.getMaxDiscountValue(), targetMaxDiscountValue)
+                || !Objects.equals(currentTicketTypeIds, targetTicketTypeIds);
     }
 
     @Override
@@ -269,6 +305,7 @@ public class VoucherServiceImpl implements VoucherService {
     }
 
     @Override
+    @Transactional
     public void deleteVoucher(String id) {
         String deletorId = securityUtils.getCurrentUserId();
         Voucher voucher = Optional.ofNullable(voucherRepository.findVoucherById(id))
@@ -276,9 +313,16 @@ public class VoucherServiceImpl implements VoucherService {
         if (voucher.getDeletedAt() != null) {
             throw new AppException(ErrorCode.VOUCHER_ALREADY_DELETED);
         }
-        if (voucher.getUsedQuantity() > 0 || voucher.getReservedQuantity() > 0 || reservationRepository.existsByVoucherIdAndDeletedAtIsNull(id)) {
+        if (voucher.getUsedQuantity() > 0 || voucher.getReservedQuantity() > 0
+                || reservationRepository.existsByVoucherIdAndDeletedAtIsNull(id)) {
             throw new AppException(ErrorCode.VOUCHER_HAS_RESERVATIONS);
         }
+        long currentVersion = voucher.getVersion() != null ? voucher.getVersion() : 0L;
+        int updated = voucherRepository.claimVersion(voucher.getId(), currentVersion);
+        if (updated == 0) {
+            throw new AppException(ErrorCode.CONCURRENT_UPDATE);
+        }
+        voucher.setVersion(currentVersion + 1L);
         voucher.setName(voucher.getName() + "-deleted-" + System.currentTimeMillis());
         voucher.setCode(voucher.getCode() + "-deleted-" + System.currentTimeMillis());
         voucher.setUpdatedAt(LocalDateTime.now());
@@ -289,6 +333,7 @@ public class VoucherServiceImpl implements VoucherService {
     }
 
     @Override
+    @Transactional
     public void restoreVoucher(String id) {
         String restorId = securityUtils.getCurrentUserId();
         Voucher voucher = Optional.ofNullable(voucherRepository.findVoucherById(id))
@@ -302,6 +347,12 @@ public class VoucherServiceImpl implements VoucherService {
                 voucherRepository.existsByCodeAndIdNot(code, id)) {
             throw new AppException(ErrorCode.CATEGORY_EXISTS);
         }
+        long currentVersion = voucher.getVersion() != null ? voucher.getVersion() : 0L;
+        int updated = voucherRepository.claimVersion(voucher.getId(), currentVersion);
+        if (updated == 0) {
+            throw new AppException(ErrorCode.CONCURRENT_UPDATE);
+        }
+        voucher.setVersion(currentVersion + 1L);
         voucher.setName(name);
         voucher.setCode(code);
         voucher.setUpdatedAt(LocalDateTime.now());
@@ -358,7 +409,8 @@ public class VoucherServiceImpl implements VoucherService {
             throw new AppException(ErrorCode.VOUCHER_EXPIRED);
 
         // 3. Kiểm tra số lượng
-        if ((voucher.getIsUnlimited() == null || !voucher.getIsUnlimited()) && voucher.getReservedQuantity() >= voucher.getQuantity()) {
+        if ((voucher.getIsUnlimited() == null || !voucher.getIsUnlimited())
+                && voucher.getReservedQuantity() >= voucher.getQuantity()) {
             throw new AppException(ErrorCode.VOUCHER_EXHAUSTED);
         }
     }
@@ -596,6 +648,5 @@ public class VoucherServiceImpl implements VoucherService {
 
         return errors;
     }
-
 
 }

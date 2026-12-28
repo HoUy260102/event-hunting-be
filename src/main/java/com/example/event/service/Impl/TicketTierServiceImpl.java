@@ -50,6 +50,7 @@ public class TicketTierServiceImpl implements TicketTierService {
     }
 
     @Override
+    @Transactional
     public List<TicketTier> updateTicketTiers(List<UpdateTicketTierReq> ticketTiersReq, TicketType ticketType, String updatorId) {
         List<TicketTier> existingTiers = ticketTierRepository.findTicketTiersByTicketType_IdAndDeletedAtIsNull(ticketType.getId());
 
@@ -90,33 +91,58 @@ public class TicketTierServiceImpl implements TicketTierService {
             } else {
                 TicketTier ticketTier = Optional.ofNullable(ticketTierRepository.findTicketTierById(ticketTierReq.getId()))
                         .orElseThrow(() -> new AppException(ErrorCode.TICKET_TIER_NOT_FOUND));
-                
-                if (ticketTierReq.getVersion() != null && !ticketTierReq.getVersion().equals(ticketTier.getVersion())) {
+
+                long currentVersion = ticketTier.getVersion() != null ? ticketTier.getVersion() : 0L;
+                if (ticketTierReq.getVersion() != null && !Objects.equals(ticketTierReq.getVersion(), currentVersion)) {
                     log.warn("[TICKET-TIER] Xung đột phiên bản khi cập nhật hạng vé: tierId={}, expectedVersion={}, actualVersion={}",
-                            ticketTier.getId(), ticketTierReq.getVersion(), ticketTier.getVersion());
+                            ticketTier.getId(), ticketTierReq.getVersion(), currentVersion);
                     throw new AppException(ErrorCode.CONCURRENT_UPDATE);
                 }
-                
-                ticketTier.setName(ticketTierReq.getName());
-                ticketTier.setPrice(ticketTierReq.getPrice());
+
                 if (ticketTierReq.getLimitQuantity() < ticketTier.getSoldQuantity()) {
                     log.warn("[TICKET-TIER] Số lượng giới hạn nhỏ hơn số vé đã bán: tierId={}, limitQuantity={}, soldQuantity={}",
                             ticketTier.getId(), ticketTierReq.getLimitQuantity(), ticketTier.getSoldQuantity());
                     throw new AppException(ErrorCode.LIMIT_QUANTITY_LESS_THAN_SOLD);
                 }
-                ticketTier.setLimitQuantity(ticketTierReq.getLimitQuantity());
-                ticketTier.setSaleStartTime(ticketTierReq.getSaleStartTime());
-                ticketTier.setSaleEndTime(ticketTierReq.getSaleEndTime());
-                ticketTier.setDescription(ticketTierReq.getDescription());
-                ticketTier.setStatus(ticketTierReq.getStatus());
-                ticketTier.setTicketType(ticketType);
 
-                ticketTier.setUpdatedAt(LocalDateTime.now());
-                ticketTier.setUpdatedBy(updatorId);
+                if (hasTicketTierChanged(ticketTier, ticketTierReq)) {
+                    long expectedVersion = ticketTierReq.getVersion() != null ? ticketTierReq.getVersion() : currentVersion;
+                    int updated = ticketTierRepository.claimVersion(ticketTier.getId(), expectedVersion);
+                    if (updated == 0) {
+                        log.warn("[TICKET-TIER] Xung đột phiên bản khi cập nhật hạng vé: tierId={}, expectedVersion={}, actualVersion={}",
+                                ticketTier.getId(), expectedVersion, currentVersion);
+                        throw new AppException(ErrorCode.CONCURRENT_UPDATE);
+                    }
+                    ticketTier.setVersion(expectedVersion + 1L);
+                    ticketTier.setName(ticketTierReq.getName());
+                    ticketTier.setPrice(ticketTierReq.getPrice());
+                    ticketTier.setLimitQuantity(ticketTierReq.getLimitQuantity());
+                    ticketTier.setSaleStartTime(ticketTierReq.getSaleStartTime());
+                    ticketTier.setSaleEndTime(ticketTierReq.getSaleEndTime());
+                    ticketTier.setDescription(ticketTierReq.getDescription());
+                    if (ticketTierReq.getStatus() != null) {
+                        ticketTier.setStatus(ticketTierReq.getStatus());
+                    }
+                    ticketTier.setTicketType(ticketType);
+
+                    ticketTier.setUpdatedAt(LocalDateTime.now());
+                    ticketTier.setUpdatedBy(updatorId);
+                }
                 ticketTiersToSave.add(ticketTier);
             }
         }
         return ticketTiersToSave;
+    }
+
+    private boolean hasTicketTierChanged(TicketTier ticketTier, UpdateTicketTierReq req) {
+        boolean statusChanged = req.getStatus() != null && !Objects.equals(ticketTier.getStatus(), req.getStatus());
+        return statusChanged
+                || !Objects.equals(ticketTier.getName(), req.getName())
+                || !Objects.equals(ticketTier.getPrice(), req.getPrice())
+                || !Objects.equals(ticketTier.getLimitQuantity(), req.getLimitQuantity())
+                || !Objects.equals(ticketTier.getSaleStartTime(), req.getSaleStartTime())
+                || !Objects.equals(ticketTier.getSaleEndTime(), req.getSaleEndTime())
+                || !Objects.equals(ticketTier.getDescription(), req.getDescription());
     }
 
     @Transactional

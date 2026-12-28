@@ -19,8 +19,8 @@ public class TicketTier {
     @Id
     @UlidID
     private String id;
-    @Version
-    private Long version;
+    @Column(nullable = false)
+    private Long version = 0L;
     private String name;
     private Long price;
     private Integer limitQuantity;
