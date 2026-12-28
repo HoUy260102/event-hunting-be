@@ -16,8 +16,7 @@ public interface ShowService {
 
     ShowDTO createShow(CreateShowReq showReq, String eventId);
 
-    ShowDTO updateShow(UpdateShowReq showReq, String showId,
-            String eventId);
+    ShowDTO updateShow(UpdateShowReq showReq, String showId);
 
     ShowRegistryDTO findShowRegistryById(String id);
 

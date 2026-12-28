@@ -5,7 +5,6 @@ import com.example.event.constant.TicketTypeStatus;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotBlank;
-import jakarta.validation.constraints.NotEmpty;
 import jakarta.validation.constraints.NotNull;
 import lombok.Data;
 
@@ -28,10 +27,6 @@ public class UpdateTicketTypeReq {
     private SeatingType seatingType;
     private String sectionId;
     private String seatMapSvg;
-
-    @Valid
-    @NotEmpty(message = "Phải có ít nhất một đợt mở bán (Tier)")
-    private List<UpdateTicketTierReq> ticketTiers;
 
     @Valid
     private List<UpdateSeatReq> seats;

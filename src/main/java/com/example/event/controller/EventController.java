@@ -50,17 +50,6 @@ public class EventController {
         return ResponseEntity.status(HttpStatus.CREATED).body(response);
     }
 
-    @PutMapping("/{eventId}/shows/{showId}")
-    public ResponseEntity<?> updateShow(@Valid @RequestBody UpdateShowReq req, @PathVariable String eventId, @PathVariable String showId) {
-        ShowDTO showDTO = showService.updateShow(req, showId, eventId);
-        ApiResponse response = ApiResponse.builder()
-                .status(HttpStatus.OK.value())
-                .message("Thành công.")
-                .data(showDTO)
-                .build();
-        return ResponseEntity.status(HttpStatus.OK).body(response);
-    }
-
     @PatchMapping("/{id}/status")
     public ResponseEntity<?> updateEventStatus(@Valid @RequestBody UpdateEventStatusReq req, @PathVariable String id) {
         eventService.updateEventStatus(id, req);

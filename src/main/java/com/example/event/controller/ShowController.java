@@ -1,7 +1,9 @@
 package com.example.event.controller;
 
 import com.example.event.dto.*;
+import com.example.event.dto.request.CreateTicketTypeReq;
 import com.example.event.dto.request.QueueJoinReq;
+import com.example.event.dto.request.UpdateShowReq;
 import com.example.event.dto.request.UpdateShowStatusReq;
 import com.example.event.dto.response.ApiResponse;
 import com.example.event.dto.response.QueueStatusResponse;
@@ -9,6 +11,7 @@ import com.example.event.service.ShowService;
 import com.example.event.service.TicketQueueService;
 import com.example.event.service.TicketTypeService;
 import com.example.event.service.VoucherService;
+import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
@@ -26,6 +29,28 @@ public class ShowController {
     private final TicketQueueService ticketQueueService;
     private final TicketTypeService ticketTypeService;
     private final VoucherService voucherService;
+
+    @PutMapping("/{showId}")
+    public ResponseEntity<?> updateShow(@Valid @RequestBody UpdateShowReq req, @PathVariable String showId) {
+        ShowDTO showDTO = showService.updateShow(req, showId);
+        ApiResponse response = ApiResponse.builder()
+                .status(HttpStatus.OK.value())
+                .data(showDTO)
+                .message("Thành công.")
+                .build();
+        return ResponseEntity.status(HttpStatus.OK).body(response);
+    }
+
+    @PostMapping("/{showId}/ticket-types")
+    public ResponseEntity<?> createTicketType(@Valid @RequestBody CreateTicketTypeReq req, @PathVariable String showId) {
+        TicketTypeDTO ticketTypeDTO = ticketTypeService.createTicketType(showId, req);
+        ApiResponse response = ApiResponse.builder()
+                .status(HttpStatus.CREATED.value())
+                .data(ticketTypeDTO)
+                .message("Thành công.")
+                .build();
+        return ResponseEntity.status(HttpStatus.CREATED).body(response);
+    }
 
     @PatchMapping("/{id}/status")
     public ResponseEntity<?> updateStatus(@PathVariable String id, @RequestBody UpdateShowStatusReq status) {

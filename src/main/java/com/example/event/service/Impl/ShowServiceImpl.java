@@ -1,13 +1,11 @@
 package com.example.event.service.Impl;
 
-import com.example.event.producer.EventQdrantProducer;
 import com.example.event.config.security.SecurityUtils;
 import com.example.event.constant.*;
 import com.example.event.dto.*;
 import com.example.event.dto.request.CreateShowReq;
 import com.example.event.dto.request.CreateTicketTypeReq;
 import com.example.event.dto.request.UpdateShowReq;
-import com.example.event.dto.request.UpdateTicketTypeReq;
 import com.example.event.entity.*;
 import com.example.event.exception.AppException;
 import com.example.event.mapper.ShowMapper;
@@ -41,13 +39,8 @@ public class ShowServiceImpl implements ShowService {
     private final EventRepository eventRepository;
     private final ShowValidator showValidator;
     private final ReservationRepository reservationRepository;
-    private final EventQdrantProducer eventQdrantProducer;
+    private final ShowSyncHelper showSyncHelper;
     private final RedisTemplate<String, String> redisTemplate;
-
-    private static final String KEY_TYPE_TOTAL = "ticket_type:{show:%s}:%s:total";
-    private static final String KEY_TYPE_RESERVED = "ticket_type:{show:%s}:%s:reserved";
-    private static final String KEY_TIER_LIMIT = "ticket_tier:{show:%s}:%s:limit";
-    private static final String KEY_TIER_RESERVED = "ticket_tier:{show:%s}:%s:reserved";
 
     @Override
     public void createShows(List<CreateShowReq> showsReq, Event event, String creatorId) {
@@ -124,37 +117,15 @@ public class ShowServiceImpl implements ShowService {
 
     @Override
     @Transactional
-    public ShowDTO updateShow(UpdateShowReq showReq, String showId, String eventId) {
-
-        Map<String, String> errorDetails = showValidator.validateShowForUpdate(showReq);
-
-        if (showReq.getStartTime() != null && showReq.getEndTime() != null) {
-            boolean isOverlap = showRepository.existsOverlappingShowForUpdate(
-                    eventId,
-                    showId,
-                    showReq.getStartTime(),
-                    showReq.getEndTime());
-
-            if (isOverlap) {
-                errorDetails.put(
-                        "startTime",
-                        "Suất diễn bị trùng thời gian với một suất khác");
-            }
-        }
-
-        if (!errorDetails.isEmpty()) {
-            log.warn("[SHOW] Xác thực cập nhật suất diễn thất bại: showId={}, eventId={}, errorDetails={}", showId,
-                    eventId, errorDetails);
-            throw new AppException(ErrorCode.SHOWS_VALIDATION_ERROR, errorDetails);
-        }
-
-        String updatorId = securityUtils.getCurrentUserId();
-
-        Event event = Optional.ofNullable(eventRepository.findEventById(eventId))
-                .orElseThrow(() -> new AppException(ErrorCode.EVENT_NOT_FOUND));
-
+    public ShowDTO updateShow(UpdateShowReq showReq, String showId) {
         Show show = Optional.ofNullable(showRepository.findShowById(showId))
                 .orElseThrow(() -> new AppException(ErrorCode.SHOW_NOT_FOUND));
+        if (show.getDeletedAt() != null) {
+            throw new AppException(ErrorCode.SHOW_NOT_FOUND);
+        }
+
+        Event event = show.getEvent();
+        String eventId = event.getId();
 
         long currentVersion = show.getVersion() != null ? show.getVersion() : 0L;
         if (showReq.getVersion() != null && !Objects.equals(showReq.getVersion(), currentVersion)) {
@@ -164,20 +135,10 @@ public class ShowServiceImpl implements ShowService {
             throw new AppException(ErrorCode.CONCURRENT_UPDATE);
         }
 
-        if (!show.getEvent().getId().equals(eventId)) {
-            log.warn("[SHOW] Suất diễn không thuộc sự kiện được chỉ định: showId={}, eventId={}, actualEventId={}",
-                    showId, eventId, show.getEvent().getId());
-            throw new AppException(ErrorCode.INVALID_EVENT_SHOW_RELATION);
-        }
-
         if (show.getStatus() == ShowStatus.CANCELLED) {
             log.warn("[SHOW] Không thể cập nhật suất diễn đã bị hủy: showId={}", showId);
             throw new AppException(ErrorCode.SHOW_ALREADY_CANCELLED);
         }
-
-        // if (show.getEndTime().isBefore(LocalDateTime.now())) {
-        // throw new AppException(ErrorCode.SHOW_ENDED);
-        // }
 
         if (show.getStatus() != ShowStatus.DRAFT &&
                 !Objects.equals(show.getSeatMapSvg(), showReq.getSeatMapSvg())) {
@@ -195,6 +156,41 @@ public class ShowServiceImpl implements ShowService {
             throw new AppException(ErrorCode.SEATMAP_TYPE_UPDATE_FORBIDDEN);
         }
 
+        Map<String, String> errorDetails = showValidator.validateShowForUpdate(showReq);
+
+        if (showReq.getStartTime() != null && showReq.getEndTime() != null) {
+            boolean isOverlap = showRepository.existsOverlappingShowForUpdate(
+                    eventId,
+                    showId,
+                    showReq.getStartTime(),
+                    showReq.getEndTime());
+
+            if (isOverlap) {
+                errorDetails.put(
+                        "startTime",
+                        "Suất diễn bị trùng thời gian với một suất khác");
+            }
+        }
+
+        if (showReq.getStartTime() != null && show.getTicketTypes() != null) {
+            boolean tierExceedsShowStart = show.getTicketTypes().stream()
+                    .filter(t -> t.getDeletedAt() == null)
+                    .flatMap(t -> t.getTicketTiers().stream())
+                    .filter(tier -> tier.getDeletedAt() == null && tier.getStatus() != TicketTierStatus.INACTIVE)
+                    .anyMatch(tier -> tier.getSaleEndTime() != null
+                            && tier.getSaleEndTime().isAfter(showReq.getStartTime()));
+            if (tierExceedsShowStart) {
+                errorDetails.put("startTime", "Thời gian bắt đầu suất diễn không được sớm hơn thời gian kết thúc bán vé của các đợt hiện có");
+            }
+        }
+
+        if (!errorDetails.isEmpty()) {
+            log.warn("[SHOW] Xác thực cập nhật suất diễn thất bại: showId={}, eventId={}, errorDetails={}", showId,
+                    eventId, errorDetails);
+            throw new AppException(ErrorCode.SHOWS_VALIDATION_ERROR, errorDetails);
+        }
+
+        String updatorId = securityUtils.getCurrentUserId();
         Show savedShow = show;
         if (hasShowChanged(show, showReq)) {
             long expectedVersion = showReq.getVersion() != null ? showReq.getVersion() : currentVersion;
@@ -217,56 +213,15 @@ public class ShowServiceImpl implements ShowService {
             show.setUpdatedAt(LocalDateTime.now());
             show.setUpdatedBy(updatorId);
             savedShow = showRepository.saveAndFlush(show);
-        }
 
-        List<TicketType> updatedTypes = ticketTypeService.updateTicketTypes(
-                showReq.getTicketTypes(),
-                savedShow,
-                updatorId);
-
-        ticketTypeRepository.saveAllAndFlush(updatedTypes);
-        List<TicketTier> tiersToSave = new ArrayList<>();
-        List<Seat> seatsToSave = new ArrayList<>();
-        for (int i = 0; i < showReq.getTicketTypes().size(); i++) {
-            UpdateTicketTypeReq typeReq = showReq.getTicketTypes().get(i);
-            TicketType savedType = updatedTypes.get(i);
-
-            List<TicketTier> tiers = ticketTierService.updateTicketTiers(
-                    typeReq.getTicketTiers(),
-                    savedType,
-                    updatorId);
-            List<Seat> currentTypeSeats = new ArrayList<>();
-            if (savedShow.getSeatMapType() == SeatMapType.SECTION_WITH_SEATS
-                    && savedType.getSeatingType() == SeatingType.SEATED) {
-                // Tạo những ghế assigned
-                currentTypeSeats = seatService.updateAssignedSeats(
-                        typeReq.getSeats(),
-                        savedType,
-                        updatorId);
-            } else {
-                // Tạo những ghế unassigned
-                currentTypeSeats = seatService.updateUnassignedSeats(
-                        savedType,
-                        typeReq.getTotalQuantity(),
-                        updatorId);
+            showSyncHelper.updateEventScheduleAndMinPrice(event);
+            if (savedShow.getStatus() == ShowStatus.ACTIVE) {
+                showSyncHelper.syncShowStockToRedis(savedShow);
             }
-            tiersToSave.addAll(tiers);
-            seatsToSave.addAll(currentTypeSeats);
-            updatedTypes.get(i).setTicketTiers(tiers);
-            updatedTypes.get(i).setSeats(currentTypeSeats);
-        }
-        seatRepository.saveAll(seatsToSave);
-        ticketTierRepository.saveAllAndFlush(tiersToSave);
-
-        savedShow.setTicketTypes(updatedTypes);
-
-        updateEventScheduleAndMinPrice(event);
-        if (savedShow.getStatus() == ShowStatus.ACTIVE) {
-            syncShowStockToRedis(savedShow);
         }
 
         log.info("[SHOW] Cập nhật thông tin suất diễn thành công: showId={}, eventId={}, status={}, updatorId={}",
-                savedShow.getId(), event.getId(), savedShow.getStatus(), updatorId);
+                savedShow.getId(), eventId, savedShow.getStatus(), updatorId);
 
         return showMapper.toDTO(savedShow);
     }
@@ -349,9 +304,9 @@ public class ShowServiceImpl implements ShowService {
         show.setUpdatedBy(updatorId);
         showRepository.saveAndFlush(show);
         if (newStatus == ShowStatus.ACTIVE) {
-            syncShowStockToRedis(show);
+            showSyncHelper.syncShowStockToRedis(show);
         }
-        updateEventScheduleAndMinPrice(show.getEvent());
+        showSyncHelper.updateEventScheduleAndMinPrice(show.getEvent());
         log.info("[SHOW] Cập nhật trạng thái suất diễn thành công: showId={}, oldStatus={}, newStatus={}, updatorId={}",
                 showId, oldStatus, newStatus, updatorId);
     }
@@ -445,7 +400,7 @@ public class ShowServiceImpl implements ShowService {
         if (!seatsToSave.isEmpty())
             seatRepository.saveAll(seatsToSave);
         savedShow.setTicketTypes(createdTypes);
-        updateEventScheduleAndMinPrice(event);
+        showSyncHelper.updateEventScheduleAndMinPrice(event);
         log.info("[SHOW] Tạo đơn lẻ suất diễn thành công: showId={}, eventId={}, creatorId={}",
                 savedShow.getId(), event.getId(), creatorId);
         return showMapper.toDTO(show);
@@ -518,59 +473,6 @@ public class ShowServiceImpl implements ShowService {
         showRepository.restoreShows(ids, now, restorerId);
     }
 
-    private void updateEventScheduleAndMinPrice(Event event) {
-
-        List<Show> shows = showRepository
-                .findByEvent_IdAndDeletedAtIsNull(event.getId());
-        if (shows.isEmpty())
-            return;
-
-        LocalDateTime startTime = shows.stream()
-                .filter(show -> show.getStatus() == ShowStatus.ACTIVE)
-                .map(Show::getStartTime)
-                .min(LocalDateTime::compareTo)
-                .orElse(event.getStartTime());
-
-        LocalDateTime endTime = shows.stream()
-                .filter(show -> show.getStatus() == ShowStatus.ACTIVE)
-                .map(Show::getEndTime)
-                .max(LocalDateTime::compareTo)
-                .orElse(event.getEndTime());
-
-        Long minPrice = shows.stream()
-                .filter((show) -> show.getStatus() == ShowStatus.ACTIVE)
-                .flatMap((show) -> show.getTicketTypes().stream())
-                .filter((type) -> type.getStatus() == TicketTypeStatus.ACTIVE && type.getDeletedAt() == null)
-                .flatMap((type) -> type.getTicketTiers().stream())
-                .filter((tier) -> tier.getStatus() == TicketTierStatus.ACTIVE && tier.getDeletedAt() == null)
-                .map(tier -> tier.getPrice())
-                .min(Long::compare)
-                .orElse(event.getMinPrice());
-        boolean hasScheduleOrPriceChanged = !Objects.equals(startTime, event.getStartTime())
-                || !Objects.equals(endTime, event.getEndTime())
-                || !Objects.equals(minPrice, event.getMinPrice());
-        if (!hasScheduleOrPriceChanged) {
-            return;
-        }
-
-        long currentVersion = event.getVersion() != null ? event.getVersion() : 0L;
-        int updated = eventRepository.claimVersion(event.getId(), currentVersion);
-        if (updated == 0) {
-            log.warn("[EVENT] Xung đột phiên bản khi cập nhật thời gian sự kiện: eventId={}, expectedVersion={}",
-                    event.getId(), currentVersion);
-            throw new AppException(ErrorCode.CONCURRENT_UPDATE);
-        }
-        event.setVersion(currentVersion + 1L);
-        event.setStartTime(startTime);
-        event.setEndTime(endTime);
-        event.setMinPrice(minPrice);
-        Event savedEvent = eventRepository.saveAndFlush(event);
-
-        if (savedEvent.getStatus() == EventStatus.PUBLISHED) {
-            eventQdrantProducer.syncEvent(savedEvent, "UPSERT");
-        }
-    }
-
     private boolean hasShowChanged(Show show, UpdateShowReq req) {
         boolean statusChanged = req.getStatus() != null && !Objects.equals(show.getStatus(), req.getStatus());
         return statusChanged
@@ -580,38 +482,6 @@ public class ShowServiceImpl implements ShowService {
                 || !Objects.equals(show.getEndTime(), req.getEndTime())
                 || !Objects.equals(show.getSeatMapType(), req.getSeatMapType())
                 || !Objects.equals(show.getSeatMapSvg(), req.getSeatMapSvg());
-    }
-
-    void syncShowStockToRedis(Show show) {
-        String showId = show.getId();
-        for (TicketType type : show.getTicketTypes()) {
-            if (type.getDeletedAt() != null)
-                continue;
-            if (show.getSeatMapType() == SeatMapType.SECTION_WITH_SEATS && type.getSeatingType() == SeatingType.SEATED)
-                continue;
-            String typeId = type.getId();
-            int typeReserved = type.getReservedQuantity() != null ? type.getReservedQuantity() : 0;
-            redisTemplate.opsForValue().set(
-                    String.format(KEY_TYPE_TOTAL, showId, typeId),
-                    String.valueOf(type.getTotalQuantity()));
-            redisTemplate.opsForValue().setIfAbsent(
-                    String.format(KEY_TYPE_RESERVED, showId, typeId),
-                    String.valueOf(typeReserved));
-
-            for (TicketTier tier : type.getTicketTiers()) {
-                if (tier.getDeletedAt() != null)
-                    continue;
-                String tierId = tier.getId();
-                int tierReserved = tier.getReservedQuantity() != null ? tier.getReservedQuantity() : 0;
-                redisTemplate.opsForValue().set(
-                        String.format(KEY_TIER_LIMIT, showId, tierId),
-                        String.valueOf(tier.getLimitQuantity()));
-                redisTemplate.opsForValue().setIfAbsent(
-                        String.format(KEY_TIER_RESERVED, showId, tierId),
-                        String.valueOf(tierReserved));
-            }
-        }
-        log.info("[SHOW] Đã đồng bộ dữ liệu Show {} lên Redis an toàn.", showId);
     }
 
     @Override
@@ -627,7 +497,7 @@ public class ShowServiceImpl implements ShowService {
         int syncedCount = 0;
         for (Show show : activeShows) {
             try {
-                syncShowStockToRedis(show);
+                showSyncHelper.syncShowStockToRedis(show);
                 syncedCount++;
             } catch (Exception e) {
                 log.error("[SHOW] Lỗi khi đồng bộ stock Show {} lên Redis lúc khởi động: {}",
@@ -687,10 +557,10 @@ public class ShowServiceImpl implements ShowService {
             int typeTotal = type.getTotalQuantity() != null ? type.getTotalQuantity() : 0;
             int typeReserved = type.getReservedQuantity() != null ? type.getReservedQuantity() : 0;
 
-            if (setRedisKeyIfAbsent(String.format(KEY_TYPE_TOTAL, showId, typeId), String.valueOf(typeTotal))) {
+            if (setRedisKeyIfAbsent(String.format(ShowSyncHelper.KEY_TYPE_TOTAL, showId, typeId), String.valueOf(typeTotal))) {
                 restoredCount++;
             }
-            if (setRedisKeyIfAbsent(String.format(KEY_TYPE_RESERVED, showId, typeId), String.valueOf(typeReserved))) {
+            if (setRedisKeyIfAbsent(String.format(ShowSyncHelper.KEY_TYPE_RESERVED, showId, typeId), String.valueOf(typeReserved))) {
                 restoredCount++;
             }
 
@@ -701,10 +571,10 @@ public class ShowServiceImpl implements ShowService {
                 int tierLimit = tier.getLimitQuantity() != null ? tier.getLimitQuantity() : 0;
                 int tierReserved = tier.getReservedQuantity() != null ? tier.getReservedQuantity() : 0;
 
-                if (setRedisKeyIfAbsent(String.format(KEY_TIER_LIMIT, showId, tierId), String.valueOf(tierLimit))) {
+                if (setRedisKeyIfAbsent(String.format(ShowSyncHelper.KEY_TIER_LIMIT, showId, tierId), String.valueOf(tierLimit))) {
                     restoredCount++;
                 }
-                if (setRedisKeyIfAbsent(String.format(KEY_TIER_RESERVED, showId, tierId),
+                if (setRedisKeyIfAbsent(String.format(ShowSyncHelper.KEY_TIER_RESERVED, showId, tierId),
                         String.valueOf(tierReserved))) {
                     restoredCount++;
                 }
@@ -742,13 +612,13 @@ public class ShowServiceImpl implements ShowService {
             }
 
             String typeId = type.getId();
-            String typeTotalKey = String.format(KEY_TYPE_TOTAL, showId, typeId);
+            String typeTotalKey = String.format(ShowSyncHelper.KEY_TYPE_TOTAL, showId, typeId);
             if (!Boolean.TRUE.equals(redisTemplate.hasKey(typeTotalKey))) {
                 redisTemplate.opsForValue().set(typeTotalKey, String.valueOf(type.getTotalQuantity()));
                 log.info("[SHOW] Warm-up missing Redis key: {}", typeTotalKey);
             }
 
-            String typeReservedKey = String.format(KEY_TYPE_RESERVED, showId, typeId);
+            String typeReservedKey = String.format(ShowSyncHelper.KEY_TYPE_RESERVED, showId, typeId);
             if (!Boolean.TRUE.equals(redisTemplate.hasKey(typeReservedKey))) {
                 int typeReserved = type.getReservedQuantity() != null ? type.getReservedQuantity() : 0;
                 boolean setOk = Boolean.TRUE.equals(redisTemplate.opsForValue().setIfAbsent(
@@ -762,13 +632,13 @@ public class ShowServiceImpl implements ShowService {
                 if (tier.getDeletedAt() != null)
                     continue;
                 String tierId = tier.getId();
-                String tierLimitKey = String.format(KEY_TIER_LIMIT, showId, tierId);
+                String tierLimitKey = String.format(ShowSyncHelper.KEY_TIER_LIMIT, showId, tierId);
                 if (!Boolean.TRUE.equals(redisTemplate.hasKey(tierLimitKey))) {
                     redisTemplate.opsForValue().set(tierLimitKey, String.valueOf(tier.getLimitQuantity()));
                     log.info("[SHOW] Warm-up missing Redis key: {}", tierLimitKey);
                 }
 
-                String tierReservedKey = String.format(KEY_TIER_RESERVED, showId, tierId);
+                String tierReservedKey = String.format(ShowSyncHelper.KEY_TIER_RESERVED, showId, tierId);
                 if (!Boolean.TRUE.equals(redisTemplate.hasKey(tierReservedKey))) {
                     int tierReserved = tier.getReservedQuantity() != null ? tier.getReservedQuantity() : 0;
                     boolean setOk = Boolean.TRUE.equals(redisTemplate.opsForValue().setIfAbsent(

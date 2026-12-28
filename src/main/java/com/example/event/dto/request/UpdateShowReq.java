@@ -3,14 +3,11 @@ package com.example.event.dto.request;
 import com.example.event.constant.SeatMapType;
 import com.example.event.constant.ShowStatus;
 import com.fasterxml.jackson.annotation.JsonFormat;
-import jakarta.validation.Valid;
 import jakarta.validation.constraints.Min;
-import jakarta.validation.constraints.NotEmpty;
 import jakarta.validation.constraints.NotNull;
 import lombok.Data;
 
 import java.time.LocalDateTime;
-import java.util.List;
 
 @Data
 public class UpdateShowReq {
@@ -38,8 +35,4 @@ public class UpdateShowReq {
     @NotNull(message = "Vui lòng chọn sơ đồ ghế")
     private SeatMapType seatMapType;
     private String seatMapSvg;
-
-    @Valid
-    @NotEmpty(message = "Phải có ít nhất 1 loại vé cho suất diễn này")
-    private List<UpdateTicketTypeReq> ticketTypes;
 }

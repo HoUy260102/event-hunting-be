@@ -1,5 +1,6 @@
 package com.example.event.service;
 
+import com.example.event.dto.TicketTierDTO;
 import com.example.event.dto.request.CreateTicketTierReq;
 import com.example.event.dto.request.UpdateTicketTierReq;
 import com.example.event.entity.TicketTier;
@@ -11,7 +12,10 @@ public interface TicketTierService {
     List<TicketTier> createTicketTiers(List<CreateTicketTierReq> ticketTiersReq,
                            TicketType ticketType,
                            String creatorId);
-    List<TicketTier> updateTicketTiers(List<UpdateTicketTierReq> ticketTiersReq,
-                                       TicketType ticketType,
-                                       String updatorId);
+
+    TicketTierDTO createTicketTier(String ticketTypeId, CreateTicketTierReq req);
+
+    TicketTierDTO updateTicketTier(String tierId, UpdateTicketTierReq req);
+
+    void deleteTicketTier(String tierId);
 }
