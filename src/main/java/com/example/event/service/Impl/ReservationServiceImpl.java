@@ -14,6 +14,7 @@ import com.example.event.repository.*;
 import com.example.event.service.DistributedLockService;
 import com.example.event.service.LockService;
 import com.example.event.service.ReservationService;
+import com.example.event.service.ReservationTimeoutScheduleService;
 import com.example.event.service.ShowService;
 import com.example.event.service.TicketQueueService;
 import com.example.event.service.VoucherService;
@@ -28,7 +29,6 @@ import org.springframework.data.domain.Sort;
 import org.springframework.data.jpa.domain.Specification;
 import org.springframework.messaging.simp.SimpMessagingTemplate;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionTemplate;
 
@@ -60,6 +60,7 @@ public class ReservationServiceImpl implements ReservationService {
     private final TransactionTemplate transactionTemplate;
     private final ShowService showService;
     private final ReservationInventoryProducer reservationInventoryProducer;
+    private final ReservationTimeoutScheduleService reservationTimeoutScheduleService;
 
     private static final int EXTRA_PERIOD_SECONDS = 30;
     private static final String RESERVATION_LOCK_KEY_FORMAT = "RESERVATION_LOCK:%s";
@@ -369,6 +370,8 @@ public class ReservationServiceImpl implements ReservationService {
 
             // 4. Ghi Outbox cùng transaction để đẩy sang Queue trừ tồn kho DB
             reservationInventoryProducer.sendConfirmInventory(reservation.getId(), show.getId());
+            // 5. Đăng ký lịch hết hạn vào Redis Sorted Set (best-effort, có DB fallback nếu lỗi)
+            reservationTimeoutScheduleService.schedule(reservation.getId(), reservation.getExpiresAt());
 
             reservation.setItems(itemsToSave);
             reservation.setUser(user);
@@ -408,12 +411,12 @@ public class ReservationServiceImpl implements ReservationService {
     }
 
     @Override
-    @Transactional(propagation = Propagation.REQUIRES_NEW)
-    public void releaseReservationResources(Reservation reservation, LocalDateTime now, ReservationStatus status,
+    @Transactional
+    public void releaseReservationResources(String reservationId, LocalDateTime now, ReservationStatus status,
             String updatedBy) {
-        Reservation freshRes = reservationRepository.findReservationByIdForUpdate(reservation.getId());
+        Reservation freshRes = reservationRepository.findReservationByIdForUpdate(reservationId);
         if (freshRes == null) {
-            log.warn("[RESERVATION] Không tìm thấy đơn hàng {} để giải phóng tài nguyên.", reservation.getId());
+            log.warn("[RESERVATION] Không tìm thấy đơn hàng {} để giải phóng tài nguyên.", reservationId);
             return;
         }
         if (freshRes.getStatus() == ReservationStatus.PENDING) {
@@ -435,6 +438,7 @@ public class ReservationServiceImpl implements ReservationService {
                 RESERVATION_LOCK_LEASE_SECONDS,
                 ErrorCode.RESERVATION_LOCK_FAILED,
                 () -> transactionTemplate.executeWithoutResult(status -> cancelReservationInTransaction(id)));
+        reservationTimeoutScheduleService.remove(id);
     }
 
     @Override
@@ -705,7 +709,7 @@ public class ReservationServiceImpl implements ReservationService {
                 }
             }
 
-            // Cập nhật Database
+            // Cập nhật Database trước khi giải phóng Redis và gửi thông báo
             typeQtyMap.forEach((id, qty) -> ticketTypeRepository.decrementReservedQuantity(id, qty, now, updatedBy));
             tierQtyMap.forEach((id, qty) -> ticketTierRepository.decrementReservedQuantity(id, qty, now, updatedBy));
 
@@ -715,23 +719,6 @@ public class ReservationServiceImpl implements ReservationService {
 
             if (voucher != null) {
                 voucherRepository.decreaseReservedQuantity(voucher.getId());
-            }
-
-            String lockToken = reservation.getLockToken();
-            if (!seatedItems.isEmpty()) {
-                lockService.unlockSeatsReservationItem(showId, seatedItems, lockToken);
-            }
-            if (!unassignedItems.isEmpty()) {
-                lockService.releaseUnassignedReservationItem(showId, unassignedItems);
-            }
-            if (!seatCodes.isEmpty()) {
-                String userId = reservation.getUser() != null ? reservation.getUser().getId() : null;
-                SeatSocketDTO seatSocketDTO = SeatSocketDTO.builder()
-                        .action("UNLOCK")
-                        .userId(userId)
-                        .seatCodes(seatCodes)
-                        .build();
-                messagingTemplate.convertAndSend("/topic/show/" + showId + "/seats", seatSocketDTO);
             }
 
             PaymentStatus pendingPaymentCloseStatus = status == ReservationStatus.EXPIRED
@@ -748,6 +735,25 @@ public class ReservationServiceImpl implements ReservationService {
             reservation.setUpdatedBy(updatedBy);
             reservation.setUpdatedAt(now);
             reservationRepository.save(reservation);
+
+            // Giải phóng khóa trên Redis sau khi toàn bộ SQL đã hoàn tất
+            String lockToken = reservation.getLockToken();
+            if (!unassignedItems.isEmpty()) {
+                lockService.releaseUnassignedReservationItem(showId, unassignedItems);
+            }
+            if (!seatedItems.isEmpty()) {
+                lockService.unlockSeatsReservationItem(showId, seatedItems, lockToken);
+            }
+
+            if (!seatCodes.isEmpty()) {
+                String userId = reservation.getUser() != null ? reservation.getUser().getId() : null;
+                SeatSocketDTO seatSocketDTO = SeatSocketDTO.builder()
+                        .action("UNLOCK")
+                        .userId(userId)
+                        .seatCodes(seatCodes)
+                        .build();
+                messagingTemplate.convertAndSend("/topic/show/" + showId + "/seats", seatSocketDTO);
+            }
             log.info("[RESERVATION] Đã giải phóng xong đơn hàng: id={}, status={}", reservation.getId(), status);
         } catch (Exception e) {
             log.error("[RESERVATION] Lỗi nghiêm trọng khi giải phóng tài nguyên đơn hàng {}: {}", reservation.getId(),

@@ -12,7 +12,6 @@ import org.springframework.stereotype.Component;
 import java.time.LocalDateTime;
 import java.util.Comparator;
 import java.util.List;
-import java.util.Optional;
 import java.util.stream.Collectors;
 
 @Component
@@ -115,41 +114,6 @@ public class TicketTypeMapper {
         if (activeTier.getSaleStartTime().isAfter(now)) {
             return TicketTypeStatus.COMING_SOON;
         }
-        return TicketTypeStatus.EXPIRED;
-    }
-
-    private TicketTypeStatus calculateSingleTierBusinessStatus(TicketType ticketType) {
-        LocalDateTime now = LocalDateTime.now();
-        List<TicketTier> tiers = ticketType.getTicketTiers().stream()
-                .filter(t -> t.getDeletedAt() == null && t.getStatus() != TicketTierStatus.INACTIVE)
-                .sorted(Comparator.comparing(TicketTier::getSaleStartTime))
-                .collect(Collectors.toList());
-
-        // 1. Tìm Tier "Lẽ ra phải đang bán" dựa trên thời gian
-        Optional<TicketTier> currentTier = tiers.stream()
-                .filter(t -> !now.isBefore(t.getSaleStartTime()) && now.isBefore(t.getSaleEndTime()))
-                .findFirst();
-
-        if (currentTier.isPresent()) {
-            TicketTier tier = currentTier.get();
-
-            // Nếu tạm dừng Tier này
-            if (tier.getStatus() == TicketTierStatus.SUSPENDED) return TicketTypeStatus.SUSPENDED;
-
-            // Nếu Tier này hết vé
-            if (tier.getReservedQuantity() >= tier.getLimitQuantity()) {
-                boolean hasFutureTier = tiers.stream().anyMatch(t -> t.getSaleStartTime().isAfter(now));
-                return hasFutureTier ? TicketTypeStatus.COMING_SOON : TicketTypeStatus.SOLD_OUT;
-            }
-
-            return TicketTypeStatus.ON_SALE;
-        }
-
-        // Kiểm tra xem có cái nào sắp tới không
-        boolean isAnyUpcoming = tiers.stream().anyMatch(t -> t.getSaleStartTime().isAfter(now));
-        if (isAnyUpcoming) return TicketTypeStatus.COMING_SOON;
-
-        // Nếu tất cả đã qua khung giờ
         return TicketTypeStatus.EXPIRED;
     }
 

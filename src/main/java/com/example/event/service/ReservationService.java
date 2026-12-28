@@ -27,7 +27,7 @@ public interface ReservationService {
 
     void cancelReservation(String id);
 
-    void releaseReservationResources(Reservation reservation, LocalDateTime now, ReservationStatus status, String updatedBy);
+    void releaseReservationResources(String reservationId, LocalDateTime now, ReservationStatus status, String updatedBy);
 
     ReservationDTO calculateDiscount(Reservation reservation, Voucher voucher);
 

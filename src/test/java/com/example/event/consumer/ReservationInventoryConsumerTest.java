@@ -10,6 +10,7 @@ import com.example.event.repository.TicketTypeRepository;
 import com.example.event.service.ConsumerIdempotencyService;
 import com.example.event.service.DistributedLockService;
 import com.example.event.service.LockService;
+import com.example.event.service.ReservationTimeoutScheduleService;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.junit.jupiter.api.BeforeEach;
@@ -65,6 +66,9 @@ class ReservationInventoryConsumerTest {
         private SimpMessagingTemplate messagingTemplate;
 
         @Mock
+        private ReservationTimeoutScheduleService reservationTimeoutScheduleService;
+
+        @Mock
         private Acknowledgment acknowledgment;
 
         private ReservationInventoryConsumer consumer;
@@ -84,7 +88,8 @@ class ReservationInventoryConsumerTest {
                                 ticketTierRepository,
                                 seatRepository,
                                 lockService,
-                                messagingTemplate);
+                                messagingTemplate,
+                                reservationTimeoutScheduleService);
 
                 lenient().doAnswer(inv -> {
                         ((Runnable) inv.getArgument(4)).run();
@@ -191,10 +196,12 @@ class ReservationInventoryConsumerTest {
                 InOrder order = inOrder(
                                 reservationRepository,
                                 lockService,
+                                reservationTimeoutScheduleService,
                                 messagingTemplate,
                                 acknowledgment);
                 order.verify(reservationRepository).save(reservation);
                 order.verify(lockService).unlockSeatsReservationItem(eq("show-1"), anyList(), eq("lock-1"));
+                order.verify(reservationTimeoutScheduleService).remove("res-1");
                 order.verify(messagingTemplate).convertAndSend(eq("/topic/reservations/res-1/status"),
                                 any(Object.class));
                 order.verify(acknowledgment).acknowledge();

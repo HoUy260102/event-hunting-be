@@ -21,6 +21,7 @@ import com.example.event.repository.ReservationRepository;
 import com.example.event.service.DistributedLockService;
 import com.example.event.service.EventInteractionService;
 import com.example.event.service.PaymentService;
+import com.example.event.service.ReservationTimeoutScheduleService;
 import com.example.event.service.TicketQueueService;
 import com.example.event.service.TicketService;
 import com.example.event.util.ZaloPayUtil;
@@ -65,6 +66,7 @@ public class ZaloPayPaymentServiceImpl implements PaymentService {
     private final TicketQueueService ticketQueueService;
     private final SecurityUtils securityUtils;
     private final DistributedLockService distributedLockService;
+    private final ReservationTimeoutScheduleService reservationTimeoutScheduleService;
     private final TransactionTemplate transactionTemplate;
     private final EntityManager entityManager;
     private final ObjectMapper objectMapper;
@@ -516,6 +518,7 @@ public class ZaloPayPaymentServiceImpl implements PaymentService {
                 reservation.setStatus(ReservationStatus.PAID);
                 reservation.setUpdatedAt(now);
                 reservationRepository.save(reservation);
+                reservationTimeoutScheduleService.remove(resId);
 
                 List<TicketSummaryDTO> tickets = ticketService.generateTickets(resId);
                 ticketEmailProducer.sendReservationTickets(user, tickets);

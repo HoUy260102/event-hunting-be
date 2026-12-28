@@ -45,6 +45,7 @@ public class VNPaymentServiceImpl implements PaymentService {
     private final TicketQueueService ticketQueueService;
     private final SecurityUtils securityUtils;
     private final DistributedLockService distributedLockService;
+    private final ReservationTimeoutScheduleService reservationTimeoutScheduleService;
     private final TransactionTemplate transactionTemplate;
     private final EntityManager entityManager;
     private static final Map<String, String> VNPAY_MESSAGES;
@@ -499,6 +500,7 @@ public class VNPaymentServiceImpl implements PaymentService {
                 reservation.setStatus(ReservationStatus.PAID);
                 reservation.setUpdatedAt(now);
                 reservationRepository.save(reservation);
+                reservationTimeoutScheduleService.remove(resId);
 
                 // Tạo vé và gửi toàn bộ theo đợt (batch) vào Redis stream để xử lý gửi email
                 List<TicketSummaryDTO> tickets = ticketService.generateTickets(resId);

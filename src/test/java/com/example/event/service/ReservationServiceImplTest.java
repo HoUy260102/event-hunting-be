@@ -35,6 +35,7 @@ import com.example.event.repository.VoucherRepository;
 import com.example.event.service.Impl.ReservationServiceImpl;
 import com.example.event.service.DistributedLockService;
 import com.example.event.service.LockService;
+import com.example.event.service.ReservationTimeoutScheduleService;
 import com.example.event.service.ShowService;
 import com.example.event.service.TicketQueueService;
 import com.example.event.service.VoucherService;
@@ -107,6 +108,8 @@ class ReservationServiceImplTest {
     private ShowService showService;
     @Mock
     private ReservationInventoryProducer reservationInventoryProducer;
+    @Mock
+    private ReservationTimeoutScheduleService reservationTimeoutScheduleService;
     @Mock
     private SecurityUtils securityUtils;
 

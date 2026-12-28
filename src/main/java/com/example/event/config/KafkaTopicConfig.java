@@ -26,6 +26,9 @@ public class KafkaTopicConfig {
     public static final String RESERVATION_INVENTORY_TOPIC = "reservation.inventory-topic";
     public static final String RESERVATION_INVENTORY_GROUP = "reservation-inventory-consumer-group";
 
+    public static final String RESERVATION_TIMEOUT_TOPIC = "reservation.timeout-topic";
+    public static final String RESERVATION_TIMEOUT_GROUP = "reservation-timeout-consumer-group";
+
     public static final String TICKET_EMAIL_TOPIC = "ticket.email-topic";
     public static final String TICKET_EMAIL_GROUP = "ticket-email-consumer-group";
 
@@ -50,6 +53,11 @@ public class KafkaTopicConfig {
     @Bean
     public NewTopic reservationInventoryTopic() {
         return buildTopic(RESERVATION_INVENTORY_TOPIC);
+    }
+
+    @Bean
+    public NewTopic reservationTimeoutTopic() {
+        return buildTopic(RESERVATION_TIMEOUT_TOPIC);
     }
 
     @Bean

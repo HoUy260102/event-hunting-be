@@ -24,8 +24,16 @@ public interface ReservationRepository
     List<Reservation> findAllByStatusAndExpiresAtBefore(
             ReservationStatus status, LocalDateTime expiresAt, Pageable pageable);
 
-    List<Reservation> findAllByStatusInAndExpiresAtBefore(
-            List<ReservationStatus> statuses, LocalDateTime expiresAt, Pageable pageable);
+    @Query("""
+                select r.id from Reservation r
+                where r.status in :statuses
+                  and r.expiresAt < :expiresAt
+                order by r.expiresAt asc, r.id asc
+            """)
+    List<String> findExpiredReservationIds(
+            @Param("statuses") List<ReservationStatus> statuses,
+            @Param("expiresAt") LocalDateTime expiresAt,
+            Pageable pageable);
 
     @Query("""
                 select r from Reservation r
