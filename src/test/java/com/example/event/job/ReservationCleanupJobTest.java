@@ -1,10 +1,7 @@
 package com.example.event.job;
 
-import com.example.event.constant.ErrorCode;
 import com.example.event.constant.ReservationStatus;
-import com.example.event.exception.AppException;
 import com.example.event.repository.ReservationRepository;
-import com.example.event.service.DistributedLockService;
 import com.example.event.service.ReservationService;
 import com.example.event.service.ReservationTimeoutScheduleService;
 import org.junit.jupiter.api.DisplayName;
@@ -31,16 +28,13 @@ class ReservationCleanupJobTest {
     private ReservationService reservationService;
 
     @Mock
-    private DistributedLockService distributedLockService;
-
-    @Mock
     private ReservationTimeoutScheduleService reservationTimeoutScheduleService;
 
     @InjectMocks
     private ReservationCleanupJob cleanupJob;
 
     @Test
-    @DisplayName("Fallback job should release overdue reservations with lock and clean ZSET")
+    @DisplayName("Fallback job should release overdue reservations and clean ZSET")
     void cleanupExpiredReservations_OverdueItems_ReleasesAndRemovesFromZSet() {
         when(reservationRepository.findExpiredReservationIds(
                 eq(List.of(ReservationStatus.PENDING, ReservationStatus.WAITING_INVENTORY)),
@@ -48,18 +42,15 @@ class ReservationCleanupJobTest {
                 any(Pageable.class)))
                 .thenReturn(List.of("res-1", "res-2"));
 
-        doThrow(new AppException(ErrorCode.RESERVATION_LOCK_FAILED))
-                .doAnswer(inv -> {
-                    ((Runnable) inv.getArgument(4)).run();
-                    return null;
-                })
-                .when(distributedLockService)
-                .executeWithLock(anyString(), eq(0L), eq(10L), eq(ErrorCode.RESERVATION_LOCK_FAILED), any(Runnable.class));
+        doThrow(new RuntimeException("DB lock timeout"))
+                .doNothing()
+                .when(reservationService)
+                .releaseReservationResources(anyString(), any(LocalDateTime.class), eq(ReservationStatus.EXPIRED), eq("cleanup"));
 
         cleanupJob.cleanupExpiredReservations();
 
-        verify(reservationService, never()).releaseReservationResources(
-                eq("res-1"), any(), any(), any());
+        verify(reservationService).releaseReservationResources(
+                eq("res-1"), any(LocalDateTime.class), eq(ReservationStatus.EXPIRED), eq("cleanup"));
         verify(reservationTimeoutScheduleService, never()).remove("res-1");
 
         verify(reservationService).releaseReservationResources(

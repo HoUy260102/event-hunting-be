@@ -4,7 +4,6 @@ import com.example.event.config.KafkaTopicConfig;
 import com.example.event.constant.ReservationStatus;
 import com.example.event.exception.NonRetryableMessageException;
 import com.example.event.service.ConsumerIdempotencyService;
-import com.example.event.service.DistributedLockService;
 import com.example.event.service.ReservationService;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
@@ -34,9 +33,6 @@ class ReservationTimeoutConsumerTest {
     private ConsumerIdempotencyService consumerIdempotencyService;
 
     @Mock
-    private DistributedLockService distributedLockService;
-
-    @Mock
     private TransactionTemplate transactionTemplate;
 
     @Mock
@@ -54,15 +50,8 @@ class ReservationTimeoutConsumerTest {
         consumer = new ReservationTimeoutConsumer(
                 consumerSupport,
                 consumerIdempotencyService,
-                distributedLockService,
                 transactionTemplate,
                 reservationService);
-
-        lenient().doAnswer(inv -> {
-            ((Runnable) inv.getArgument(4)).run();
-            return null;
-        }).when(distributedLockService).executeWithLock(
-                anyString(), anyLong(), anyLong(), any(), any(Runnable.class));
 
         lenient().doAnswer(inv -> {
             @SuppressWarnings("unchecked")
@@ -89,16 +78,9 @@ class ReservationTimeoutConsumerTest {
         consumer.onMessage(record, acknowledgment);
 
         InOrder order = inOrder(
-                distributedLockService,
                 consumerIdempotencyService,
                 reservationService,
                 acknowledgment);
-        order.verify(distributedLockService).executeWithLock(
-                eq("RESERVATION_LOCK:res-1"),
-                eq(2L),
-                eq(10L),
-                any(),
-                any(Runnable.class));
         order.verify(consumerIdempotencyService).tryMarkCompletedInTransaction(
                 "RESERVATION_TIMEOUT", "res-1", Duration.ofDays(7));
         order.verify(reservationService).releaseReservationResources(
@@ -161,7 +143,7 @@ class ReservationTimeoutConsumerTest {
                 "{}");
 
         assertThrows(NonRetryableMessageException.class, () -> consumer.onMessage(record, acknowledgment));
-        verifyNoInteractions(distributedLockService, transactionTemplate, reservationService);
+        verifyNoInteractions(transactionTemplate, reservationService);
         verify(acknowledgment, never()).acknowledge();
     }
 }

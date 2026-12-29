@@ -1,11 +1,9 @@
 package com.example.event.consumer;
 
 import com.example.event.config.KafkaTopicConfig;
-import com.example.event.constant.ErrorCode;
 import com.example.event.constant.ReservationStatus;
 import com.example.event.exception.NonRetryableMessageException;
 import com.example.event.service.ConsumerIdempotencyService;
-import com.example.event.service.DistributedLockService;
 import com.example.event.service.ReservationService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -34,14 +32,10 @@ public class ReservationTimeoutConsumer {
     private static final String LOG_PREFIX = "[RESERVATION-TIMEOUT-CONSUMER]";
     private static final String CONSUMER_GROUP = "RESERVATION_TIMEOUT";
     private static final String TIMEOUT_ACTOR = "timeout-consumer";
-    private static final String RESERVATION_LOCK_KEY_FORMAT = "RESERVATION_LOCK:%s";
-    private static final long RESERVATION_LOCK_WAIT_SECONDS = 2L;
-    private static final long RESERVATION_LOCK_LEASE_SECONDS = 10L;
     private static final Duration COMPLETED_TTL = Duration.ofDays(7);
 
     private final KafkaConsumerSupport consumerSupport;
     private final ConsumerIdempotencyService consumerIdempotencyService;
-    private final DistributedLockService distributedLockService;
     private final TransactionTemplate transactionTemplate;
     private final ReservationService reservationService;
 
@@ -71,13 +65,7 @@ public class ReservationTimeoutConsumer {
         log.info("{} Bắt đầu giải phóng đơn hết hạn: topic={}, partition={}, offset={}, reservationId={}",
                 LOG_PREFIX, record.topic(), record.partition(), record.offset(), reservationId);
 
-        String lockKey = String.format(RESERVATION_LOCK_KEY_FORMAT, reservationId);
-        distributedLockService.executeWithLock(
-                lockKey,
-                RESERVATION_LOCK_WAIT_SECONDS,
-                RESERVATION_LOCK_LEASE_SECONDS,
-                ErrorCode.RESERVATION_LOCK_FAILED,
-                () -> transactionTemplate.executeWithoutResult(status -> releaseInTransaction(reservationId)));
+        transactionTemplate.executeWithoutResult(status -> releaseInTransaction(reservationId));
 
         ack.acknowledge();
         log.info("{} Hoàn tất xử lý đơn hết hạn reservationId={}", LOG_PREFIX, reservationId);

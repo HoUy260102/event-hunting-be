@@ -8,7 +8,6 @@ import com.example.event.repository.SeatRepository;
 import com.example.event.repository.TicketTierRepository;
 import com.example.event.repository.TicketTypeRepository;
 import com.example.event.service.ConsumerIdempotencyService;
-import com.example.event.service.DistributedLockService;
 import com.example.event.service.LockService;
 import com.example.event.service.ReservationTimeoutScheduleService;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -40,9 +39,6 @@ class ReservationInventoryConsumerTest {
 
         @Mock
         private ConsumerIdempotencyService consumerIdempotencyService;
-
-        @Mock
-        private DistributedLockService distributedLockService;
 
         @Mock
         private TransactionTemplate transactionTemplate;
@@ -81,7 +77,6 @@ class ReservationInventoryConsumerTest {
                 consumer = new ReservationInventoryConsumer(
                                 consumerSupport,
                                 consumerIdempotencyService,
-                                distributedLockService,
                                 transactionTemplate,
                                 reservationRepository,
                                 ticketTypeRepository,
@@ -90,12 +85,6 @@ class ReservationInventoryConsumerTest {
                                 lockService,
                                 messagingTemplate,
                                 reservationTimeoutScheduleService);
-
-                lenient().doAnswer(inv -> {
-                        ((Runnable) inv.getArgument(4)).run();
-                        return null;
-                }).when(distributedLockService).executeWithLock(
-                                anyString(), anyLong(), anyLong(), any(), any(Runnable.class));
 
                 lenient().when(transactionTemplate.execute(any())).thenAnswer(inv -> {
                         TransactionCallback<?> callback = inv.getArgument(0);

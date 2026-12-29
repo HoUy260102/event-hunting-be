@@ -13,7 +13,6 @@ import com.example.event.repository.SeatRepository;
 import com.example.event.repository.TicketTierRepository;
 import com.example.event.repository.TicketTypeRepository;
 import com.example.event.service.ConsumerIdempotencyService;
-import com.example.event.service.DistributedLockService;
 import com.example.event.service.LockService;
 import com.example.event.service.ReservationTimeoutScheduleService;
 import lombok.RequiredArgsConstructor;
@@ -43,7 +42,6 @@ public class ReservationInventoryConsumer {
 
     private final KafkaConsumerSupport consumerSupport;
     private final ConsumerIdempotencyService consumerIdempotencyService;
-    private final DistributedLockService distributedLockService;
     private final TransactionTemplate transactionTemplate;
     private final ReservationRepository reservationRepository;
     private final TicketTypeRepository ticketTypeRepository;
@@ -56,9 +54,6 @@ public class ReservationInventoryConsumer {
     private static final String LOG_PREFIX = "[RESERVATION-CONSUMER]";
     private static final String CONSUMER_GROUP = "RESERVATION_INVENTORY";
     private static final String CONSUMER_ACTOR = "inventory-consumer";
-    private static final String RESERVATION_LOCK_KEY_FORMAT = "RESERVATION_LOCK:%s";
-    private static final long RESERVATION_LOCK_WAIT_SECONDS = 2L;
-    private static final long RESERVATION_LOCK_LEASE_SECONDS = 10L;
     private static final Duration COMPLETED_TTL = Duration.ofDays(7);
 
     @RetryableTopic(attempts = "3", backoff = @Backoff(delay = 3_000, multiplier = 3.0), numPartitions = "1", concurrency = "1", replicationFactor = "1", topicSuffixingStrategy = TopicSuffixingStrategy.SUFFIX_WITH_INDEX_VALUE, retryTopicSuffix = "-retry", dltTopicSuffix = "-dlt", exclude = {
@@ -78,7 +73,7 @@ public class ReservationInventoryConsumer {
         log.info("{} Bắt đầu xử lý topic={}, partition={}, offset={}, reservationId={}, outboxId={}",
                 LOG_PREFIX, record.topic(), record.partition(), record.offset(), reservationId, outboxId);
 
-        processReservationInventory(reservationId, outboxId);
+        executeInventoryFlow(reservationId, outboxId);
         ack.acknowledge();
         log.info("{} Hoàn tất xử lý topic={}, partition={}, offset={}, reservationId={}, outboxId={}",
                 LOG_PREFIX, record.topic(), record.partition(), record.offset(), reservationId, outboxId);
@@ -95,16 +90,6 @@ public class ReservationInventoryConsumer {
         if (ack != null) {
             ack.acknowledge();
         }
-    }
-
-    private void processReservationInventory(String reservationId, String outboxId) {
-        String lockKey = String.format(RESERVATION_LOCK_KEY_FORMAT, reservationId);
-        distributedLockService.executeWithLock(
-                lockKey,
-                RESERVATION_LOCK_WAIT_SECONDS,
-                RESERVATION_LOCK_LEASE_SECONDS,
-                ErrorCode.RESERVATION_LOCK_FAILED,
-                () -> executeInventoryFlow(reservationId, outboxId));
     }
 
     private void executeInventoryFlow(String reservationId, String outboxId) {

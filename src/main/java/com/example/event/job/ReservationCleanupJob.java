@@ -1,10 +1,7 @@
 package com.example.event.job;
 
-import com.example.event.constant.ErrorCode;
 import com.example.event.constant.ReservationStatus;
-import com.example.event.exception.AppException;
 import com.example.event.repository.ReservationRepository;
-import com.example.event.service.DistributedLockService;
 import com.example.event.service.ReservationService;
 import com.example.event.service.ReservationTimeoutScheduleService;
 import lombok.RequiredArgsConstructor;
@@ -23,13 +20,9 @@ import java.util.List;
 public class ReservationCleanupJob {
     private static final int BATCH_SIZE = 100;
     private static final long FALLBACK_GRACE_MINUTES = 2L;
-    private static final String RESERVATION_LOCK_KEY_FORMAT = "RESERVATION_LOCK:%s";
-    private static final long LOCK_WAIT_SECONDS = 0L;
-    private static final long LOCK_LEASE_SECONDS = 10L;
 
     private final ReservationRepository reservationRepository;
     private final ReservationService reservationService;
-    private final DistributedLockService distributedLockService;
     private final ReservationTimeoutScheduleService reservationTimeoutScheduleService;
 
     /**
@@ -52,24 +45,10 @@ public class ReservationCleanupJob {
         log.info("[RESERVATION-CLEANUP] Fallback phát hiện {} đơn hàng quá hạn chưa giải phóng",
                 reservationIds.size());
         for (String reservationId : reservationIds) {
-            String lockKey = String.format(RESERVATION_LOCK_KEY_FORMAT, reservationId);
             try {
-                distributedLockService.executeWithLock(
-                        lockKey,
-                        LOCK_WAIT_SECONDS,
-                        LOCK_LEASE_SECONDS,
-                        ErrorCode.RESERVATION_LOCK_FAILED,
-                        () -> reservationService.releaseReservationResources(
-                                reservationId, now, ReservationStatus.EXPIRED, "cleanup"));
+                reservationService.releaseReservationResources(
+                        reservationId, now, ReservationStatus.EXPIRED, "cleanup");
                 reservationTimeoutScheduleService.remove(reservationId);
-            } catch (AppException e) {
-                if (e.getErrorCode() == ErrorCode.RESERVATION_LOCK_FAILED) {
-                    log.debug("[RESERVATION-CLEANUP] Đơn hàng {} đang được xử lý bởi luồng khác, bỏ qua lượt này",
-                            reservationId);
-                } else {
-                    log.error("[RESERVATION-CLEANUP] Lỗi nghiệp vụ khi giải phóng đơn hàng {}: {}",
-                            reservationId, e.getMessage(), e);
-                }
             } catch (Exception e) {
                 log.error("[RESERVATION-CLEANUP] Lỗi khi giải phóng đơn hàng {}: {}",
                         reservationId, e.getMessage(), e);
